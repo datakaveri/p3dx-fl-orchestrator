@@ -17,7 +17,7 @@ func TestContractByProject(t *testing.T) {
 		gotPath, gotAuth = r.URL.EscapedPath(), r.Header.Get("Authorization")
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/with"):
-			_, _ = w.Write([]byte(`{"status":"SUCCESS","contract":{"project_id":"proj/with","contract_id":"c1","session_info":{"session_id":"sub-1"},"fl_config":{"num_rounds":3,"local_epochs":2,"learning_rate":0.001,"batch_size":16}}}`))
+			_, _ = w.Write([]byte(`{"status":"SUCCESS","contract":{"project_id":"proj/with","contract_id":"c1","session_id":"sub-1","fl_config":{"num_rounds":3,"local_epochs":2,"learning_rate":0.001,"batch_size":16}}}`))
 		case strings.HasSuffix(r.URL.Path, "/without"):
 			_, _ = w.Write([]byte(`{"status":"SUCCESS","contract":{"project_id":"without","contract_id":"c2"}}`))
 		default:
@@ -32,7 +32,7 @@ func TestContractByProject(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.ProjectID != "proj/with" || got.ContractID != "c1" || got.SessionInfo.SessionID != "sub-1" {
+	if got.ProjectID != "proj/with" || got.ContractID != "c1" || got.SessionID != "sub-1" {
 		t.Fatalf("contract = %+v", got)
 	}
 	if got.FLConfig == nil || *got.FLConfig != (FLRunConfig{NumRounds: 3, LocalEpochs: 2, LearningRate: 0.001, BatchSize: 16}) {
@@ -74,7 +74,7 @@ func TestContractParties(t *testing.T) {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		_, _ = w.Write([]byte(`{"status":"SUCCESS","contract":{"parties":{"user":{"id":"flowner","name":"flowner"},"data_providers":[{"id":"sub-uuid","name":"prov-a"}]}}}`))
+		_, _ = w.Write([]byte(`{"status":"SUCCESS","contract":{"parties":{"compute_user":{"id":"flowner","name":"flowner"},"data_providers":[{"id":"sub-uuid","prov_name":"prov-a"}]}}}`))
 	}))
 	defer srv.Close()
 	c := New(srv.URL+"/api/v1", staticToken("svc-token"))

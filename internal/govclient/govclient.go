@@ -50,9 +50,9 @@ func New(baseURL string, token TokenFunc) *Client {
 var ErrNoContract = errors.New("gov_layer has no contract for this submission")
 
 // Parties are the contract's signing parties, as far as authorization
-// needs them: UserName is the session's output owner (parties.user.name),
-// DataProviders the data providers' usernames (parties.data_providers[].name;
-// their "id" is the Keycloak sub).
+// needs them: UserName is the session's output owner
+// (parties.compute_user.name), DataProviders the data providers' usernames
+// (parties.data_providers[].prov_name; their "id" is the Keycloak sub).
 type Parties struct {
 	UserName      string
 	DataProviders []string
@@ -79,24 +79,22 @@ func (p *Parties) IsDataProvider(username string) bool {
 type contractBody struct {
 	Status   string `json:"status"`
 	Contract *struct {
-		ContractID  string `json:"contract_id"`
-		ProjectID   string `json:"project_id"`
-		JobID       string `json:"job_id"`
-		Technique   string `json:"technique"`
-		SessionInfo struct {
-			SessionID string `json:"session_id"`
-		} `json:"session_info"`
-		Lifecycle struct {
+		ContractID string `json:"contract_id"`
+		ProjectID  string `json:"project_id"`
+		JobID      string `json:"job_id"`
+		Technique  string `json:"technique"`
+		SessionID  string `json:"session_id"`
+		Validity   struct {
 			ValidUntil time.Time `json:"valid_until"`
-		} `json:"lifecycle"`
+		} `json:"validity"`
 		Parties struct {
-			User struct {
+			ComputeUser struct {
 				ID   string `json:"id"`
 				Name string `json:"name"`
-			} `json:"user"`
+			} `json:"compute_user"`
 			DataProviders []struct {
 				ID   string `json:"id"`
-				Name string `json:"name"`
+				Name string `json:"prov_name"`
 			} `json:"data_providers"`
 		} `json:"parties"`
 	} `json:"contract"`
@@ -143,9 +141,9 @@ func (c *Client) ContractParties(ctx context.Context, submissionID string) (*Par
 	if err != nil {
 		return nil, err
 	}
-	p := &Parties{UserName: body.Contract.Parties.User.Name}
+	p := &Parties{UserName: body.Contract.Parties.ComputeUser.Name}
 	if p.UserName == "" {
-		p.UserName = body.Contract.Parties.User.ID
+		p.UserName = body.Contract.Parties.ComputeUser.ID
 	}
 	for _, d := range body.Contract.Parties.DataProviders {
 		if d.Name != "" {
@@ -157,12 +155,10 @@ func (c *Client) ContractParties(ctx context.Context, submissionID string) (*Par
 
 // Contract is the part of a signed contract the session pinning acts on.
 type Contract struct {
-	ProjectID   string `json:"project_id"`
-	ContractID  string `json:"contract_id"`
-	SessionInfo struct {
-		SessionID string `json:"session_id"`
-	} `json:"session_info"`
-	FLConfig *FLRunConfig `json:"fl_config"` // nil when the contract has none
+	ProjectID  string       `json:"project_id"`
+	ContractID string       `json:"contract_id"`
+	SessionID  string       `json:"session_id"`
+	FLConfig   *FLRunConfig `json:"fl_config"` // nil when the contract has none
 }
 
 // ContractByProject returns the contract stored for one project
@@ -240,13 +236,13 @@ func (c *Client) GatewayAuthorization(ctx context.Context, submissionID string, 
 	if !matching {
 		return nil, fmt.Errorf("%w (contract %s)", ErrContractNotSigned, k.ContractID)
 	}
-	if !now.Before(k.Lifecycle.ValidUntil) {
+	if !now.Before(k.Validity.ValidUntil) {
 		return nil, fmt.Errorf("%w (contract %s expired at %s)", ErrContractExpired, k.ContractID,
-			k.Lifecycle.ValidUntil.UTC().Format(time.RFC3339))
+			k.Validity.ValidUntil.UTC().Format(time.RFC3339))
 	}
 	a := &gatewayca.Authorization{
 		ContractID: k.ContractID, ProjectID: k.ProjectID, JobID: k.JobID,
-		SubmissionID: k.SessionInfo.SessionID, ValidUntil: k.Lifecycle.ValidUntil,
+		SubmissionID: k.SessionID, ValidUntil: k.Validity.ValidUntil,
 		Parties: make([]gatewayca.Party, 0, len(k.Parties.DataProviders)),
 	}
 	if a.SubmissionID == "" {

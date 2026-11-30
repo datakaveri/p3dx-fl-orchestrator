@@ -226,9 +226,9 @@ func (s *stubFLConfig) ContractByProject(_ context.Context, id string) (*govclie
 	if s.contractID != "" {
 		c.ContractID = s.contractID
 	}
-	c.SessionInfo.SessionID = "sub-1"
+	c.SessionID = "sub-1"
 	if s.session != "" {
-		c.SessionInfo.SessionID = s.session
+		c.SessionID = s.session
 	}
 	return c, nil
 }

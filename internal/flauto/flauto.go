@@ -496,8 +496,8 @@ func (m *Manager) sessionFLConfig(submissionID string, s *submissionState) (*gov
 		return nil, nil, fmt.Errorf("gov_layer returned project %s, not the pinned %s", c.ProjectID, pin.ProjectID)
 	case pin.ContractID != "" && c.ContractID != pin.ContractID:
 		return nil, nil, fmt.Errorf("project %s holds contract %s, not the gateway certificate's %s", pin.ProjectID, c.ContractID, pin.ContractID)
-	case c.SessionInfo.SessionID != submissionID:
-		return nil, nil, fmt.Errorf("contract %s belongs to submission %s, not %s", c.ContractID, c.SessionInfo.SessionID, submissionID)
+	case c.SessionID != submissionID:
+		return nil, nil, fmt.Errorf("contract %s belongs to submission %s, not %s", c.ContractID, c.SessionID, submissionID)
 	}
 	fl := c.FLConfig
 	cfg, err := sessionConfigFor(fl)

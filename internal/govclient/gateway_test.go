@@ -25,8 +25,8 @@ func gatewayGov(t *testing.T, technique string, validUntil time.Time, signatures
 		switch {
 		case r.URL.Path == "/api/v1/contract/sub-1":
 			fmt.Fprintf(w, `{"status":"SUCCESS","contract":{"contract_id":"c/1","project_id":"proj-1","job_id":"job-1","technique":%q,
-				"session_info":{"session_id":"sub-1"},"lifecycle":{"valid_until":%q},
-				"parties":{"user":{"id":"u","name":"owner"},"data_providers":[{"id":"kc-alice","name":"alice"}]}}}`,
+				"session_id":"sub-1","validity":{"valid_until":%q},
+				"parties":{"compute_user":{"id":"u","name":"owner"},"data_providers":[{"id":"kc-alice","prov_name":"alice"}]}}}`,
 				technique, validUntil.UTC().Format(time.RFC3339))
 		case strings.HasSuffix(r.URL.Path, "/signatures"):
 			fmt.Fprintf(w, `{"signatures":%q,"tee":"x"}`, signatures)
