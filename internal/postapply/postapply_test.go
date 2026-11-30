@@ -153,7 +153,7 @@ func installs(t *testing.T, dir string) map[string]installRec {
 	return m
 }
 
-// backend fakes Keycloak and the controlplane on one server, plus gov_layer's
+// backend fakes Keycloak and gov_layer's VM-credential routes on one server, plus gov_layer's
 // contract check (gate) and a real gateway CA.
 type backend struct {
 	srv *httptest.Server

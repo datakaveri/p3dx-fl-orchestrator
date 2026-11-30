@@ -7,7 +7,7 @@
 //	client VM:  postapply -role data-provider -host 74.224.88.55 -submission <id> \
 //	                -user prov-a -gateway-host 20.235.21.40 -ca-file ca.pem
 //
-// For a client VM it listens on PORT (default 3002) for the controlplane's credential
+// For a client VM it listens on PORT (default 3002) for gov_layer's credential
 // hand-over (exactly like the orchestrator), then claims, delivers and wipes
 // it. Reads the same .env / environment as the server.
 package main
@@ -129,7 +129,7 @@ func main() {
 		mux.HandleFunc("/p3dx/internal/vm-credentials", handoff(cfg.InternalServiceKey, creds, got))
 		srv := &http.Server{Addr: ":" + cfg.Port, Handler: mux}
 		go func() { _ = srv.ListenAndServe() }()
-		log.Printf("waiting up to %s for the controlplane to hand over %s's VM credential on :%s …", *wait, *user, cfg.Port)
+		log.Printf("waiting up to %s for gov_layer to hand over %s's VM credential on :%s …", *wait, *user, cfg.Port)
 		var id string
 		select {
 		case id = <-got:

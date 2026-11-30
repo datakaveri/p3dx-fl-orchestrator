@@ -55,7 +55,7 @@ type Config struct {
 	// The orchestrator's own Keycloak identity (client-credentials grant,
 	// realm role fl-orchestrator): used to check contracts with gov_layer
 	// before issuing gateway certificates, to call the gateway's REST API, and
-	// for controlplane callbacks.
+	// for gov_layer's VM-credential callback.
 	KeycloakClientID     string // KEYCLOAK_CLIENT_ID (default p3dx-fl-orchestrator)
 	KeycloakClientSecret string // KEYCLOAK_CLIENT_SECRET
 	// FlotillaVMClientID is the Keycloak client VM credentials are minted
@@ -63,8 +63,8 @@ type Config struct {
 	FlotillaVMClientID string // FLOTILLA_VM_CLIENT_ID (default flotilla-vm)
 
 	GovLayerURL  string // GOV_LAYER_URL (default http://localhost:8083/api/v1)
-	AAAURL       string // AAA_URL — the controlplane as this service reaches it
-	AAAPublicURL string // AAA_PUBLIC_URL — the controlplane as client VMs reach it (sidecar token refresh)
+	AAAURL       string // AAA_URL — gov_layer's root URL as this service reaches it (VM credentials)
+	AAAPublicURL string // AAA_PUBLIC_URL — gov_layer's root URL as client VMs reach it (sidecar token refresh)
 
 	// Paths on the session VMs (cloud-init.sh.tftpl creates them).
 	GatewayDir      string // GATEWAY_DIR (default /etc/flotilla-gateway)
@@ -147,7 +147,7 @@ func Load() *Config {
 		FlotillaVMClientID:   getEnv("FLOTILLA_VM_CLIENT_ID", "flotilla-vm"),
 
 		GovLayerURL:  strings.TrimRight(getEnv("GOV_LAYER_URL", "http://localhost:8083/api/v1"), "/"),
-		AAAURL:       strings.TrimRight(getEnv("AAA_URL", "http://localhost:8443"), "/"),
+		AAAURL:       strings.TrimRight(getEnv("AAA_URL", "http://localhost:8083"), "/"),
 		AAAPublicURL: strings.TrimRight(os.Getenv("AAA_PUBLIC_URL"), "/"),
 
 		GatewayDir:      getEnv("GATEWAY_DIR", "/etc/flotilla-gateway"),

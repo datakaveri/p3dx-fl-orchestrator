@@ -17,7 +17,7 @@ type autoCreateInput struct {
 	VMName       string `json:"vmName"`
 	RunKey       string `json:"runKey"`
 	SubmissionID string `json:"submissionId"`
-	// CredentialID names the VM credential the controlplane handed over after the
+	// CredentialID names the VM credential gov_layer handed over after the
 	// provider authorized this VM; required for a data-provider VM.
 	CredentialID string `json:"credentialId"`
 	// An "outputOwnerUsername" body field is no longer read: the owner comes
@@ -270,8 +270,8 @@ type registerExpectedInput struct {
 	Count        int    `json:"count"`
 }
 
-// POST /p3dx/internal/register-expected-providers — called by p3dx-aaa's
-// /gov/start-fl-session once it knows the full participating_providers list
+// POST /p3dx/internal/register-expected-providers — called by gov_layer's
+// FL session start once it knows the full participating_providers list
 // for a submission, so flauto knows how many clients to wait for before
 // auto-starting the FL session.
 func (s *Server) postRegisterExpectedProviders(w http.ResponseWriter, r *http.Request) {
@@ -297,7 +297,7 @@ type vmCredentialInput struct {
 	ExpiresAt    string `json:"expires_at"`
 }
 
-// POST /p3dx/internal/vm-credentials — the controlplane hands over a freshly issued
+// POST /p3dx/internal/vm-credentials — gov_layer hands over a freshly issued
 // VM credential (X-Internal-Key). Held in memory only until the provider's
 // provisioning run claims and delivers it; never logged.
 func (s *Server) postVMCredential(w http.ResponseWriter, r *http.Request) {
