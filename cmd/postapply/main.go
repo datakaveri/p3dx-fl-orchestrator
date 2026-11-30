@@ -7,7 +7,7 @@
 //	client VM:  postapply -role data-provider -host 74.224.88.55 -submission <id> \
 //	                -user prov-a -gateway-host 20.235.21.40 -ca-file ca.pem
 //
-// For a client VM it listens on PORT (default 3002) for p3dx-aaa's credential
+// For a client VM it listens on PORT (default 3002) for gov_layer's credential
 // hand-over (exactly like the orchestrator), then claims, delivers and wipes
 // it. Reads the same .env / environment as the server.
 package main
@@ -22,6 +22,8 @@ import (
 
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/config"
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/flauto"
+	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/govclient"
+	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/httpapi"
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/keycloak"
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/postapply"
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/vmcred"
@@ -31,11 +33,13 @@ import (
 // followSession runs the real flauto against the secured gateway: poll
 // /client_status over HTTPS with the service token until -expect clients
 // are connected, start the session, and print flauto's events until done.
-func followSession(cfg *config.Config, tokens *keycloak.TokenSource, submission, ip, caPEM string, expect int, wait time.Duration) {
+func followSession(cfg *config.Config, tokens *keycloak.TokenSource, submission, ip string, cert *postapply.GatewayCert, expect int, wait time.Duration) {
 	store := vmsession.NewStore()
 	flow := flauto.NewManager(store, tokens.Token, cfg.GatewayRESTPort)
+	flow.SetFLConfigSource(govclient.New(cfg.GovLayerURL, tokens.Token))
 	runToken := store.CreateToken("postapply", "user")
-	if err := flow.SetGatewayCA(submission, caPEM); err != nil {
+	if err := flow.SetGatewayCA(submission, cert.CAPEM,
+		flauto.ContractPin{ProjectID: cert.ProjectID, ContractID: cert.ContractID}); err != nil {
 		log.Fatal(err)
 	}
 	flow.RegisterOwnerVM(submission, ip, runToken)
@@ -82,7 +86,13 @@ func main() {
 		cfg.SSHUser = *sshUser
 	}
 	tokens := keycloak.NewTokenSource(cfg.KeycloakBaseURL, cfg.KeycloakRealm, cfg.KeycloakClientID, cfg.KeycloakClientSecret)
-	run := postapply.New(cfg, tokens)
+	// The same gateway CA the server uses (same .env), so a gateway secured
+	// here is trusted by the orchestrator too.
+	ca, err := httpapi.LoadGatewayCA(cfg)
+	if err != nil {
+		log.Fatal(err)
+	}
+	run := postapply.New(cfg, tokens, ca, govclient.New(cfg.GovLayerURL, tokens.Token))
 	known, _ := os.MkdirTemp("", "postapply-")
 	defer os.RemoveAll(known)
 	target := postapply.SSHTarget{Host: *host, User: cfg.SSHUser, Port: cfg.SSHPort, KeyPath: *sshKey,
@@ -102,7 +112,7 @@ func main() {
 		}
 		log.Printf("gateway secured: serial %s, contract %s, not after %s", cert.Serial, cert.ContractID, cert.NotAfter)
 		if *startSession {
-			followSession(cfg, tokens, *submission, *publicIP, cert.CAPEM, *expect, *sessionWait)
+			followSession(cfg, tokens, *submission, *publicIP, cert, *expect, *sessionWait)
 		}
 
 	case "data-provider":
@@ -119,7 +129,7 @@ func main() {
 		mux.HandleFunc("/p3dx/internal/vm-credentials", handoff(cfg.InternalServiceKey, creds, got))
 		srv := &http.Server{Addr: ":" + cfg.Port, Handler: mux}
 		go func() { _ = srv.ListenAndServe() }()
-		log.Printf("waiting up to %s for p3dx-aaa to hand over %s's VM credential on :%s …", *wait, *user, cfg.Port)
+		log.Printf("waiting up to %s for gov_layer to hand over %s's VM credential on :%s …", *wait, *user, cfg.Port)
 		var id string
 		select {
 		case id = <-got:
