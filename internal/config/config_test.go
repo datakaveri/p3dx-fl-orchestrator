@@ -1,6 +1,9 @@
 package config
 
-import "testing"
+import (
+	"path/filepath"
+	"testing"
+)
 
 func TestParseDryRunVMs(t *testing.T) {
 	got, err := ParseDryRunVMs(" user = 192.0.2.10 , data-provider=198.51.100.20 ")
@@ -22,5 +25,44 @@ func TestParseDryRunVMs(t *testing.T) {
 		if _, err := ParseDryRunVMs(bad); err == nil {
 			t.Errorf("%q: expected error", bad)
 		}
+	}
+}
+
+func TestAzureConfig(t *testing.T) {
+	t.Setenv("AZ_SHIM_PATH", "")
+	for _, k := range []string{"AZURE_SERVER_CLIENT_ID", "AZURE_SERVER_CLIENT_SECRET", "AZURE_SERVER_TENANT_ID", "AZURE_SERVER_SUBSCRIPTION_ID"} {
+		t.Setenv(k, "v")
+	}
+	cfg := Load()
+	if want := filepath.Join(cfg.ServiceRoot, "bin", "az-shim"); cfg.AzShimPath != want {
+		t.Errorf("AzShimPath = %q, want %q", cfg.AzShimPath, want)
+	}
+	if !cfg.AzureServerConfigured() {
+		t.Error("server app should be configured")
+	}
+	t.Setenv("AZURE_SERVER_SUBSCRIPTION_ID", "")
+	if !Load().AzureServerConfigured() {
+		t.Error("subscription id is optional")
+	}
+	t.Setenv("AZ_SHIM_PATH", "/opt/az-shim")
+	t.Setenv("AZURE_SERVER_CLIENT_SECRET", "")
+	cfg = Load()
+	if cfg.AzShimPath != "/opt/az-shim" || cfg.AzureServerConfigured() {
+		t.Errorf("AzShimPath = %q, configured = %v", cfg.AzShimPath, cfg.AzureServerConfigured())
+	}
+}
+
+func TestAutoTeardownConfig(t *testing.T) {
+	t.Setenv("AUTO_TEARDOWN", "")
+	t.Setenv("TEARDOWN_STATE_DIR", "")
+	cfg := Load()
+	if !cfg.AutoTeardown || cfg.TeardownStateDir != filepath.Join(cfg.ServiceRoot, "state", "teardown") {
+		t.Fatalf("defaults: %v %q", cfg.AutoTeardown, cfg.TeardownStateDir)
+	}
+	t.Setenv("AUTO_TEARDOWN", "false")
+	t.Setenv("TEARDOWN_STATE_DIR", "/var/td")
+	cfg = Load()
+	if cfg.AutoTeardown || cfg.TeardownStateDir != "/var/td" {
+		t.Fatalf("set: %v %q", cfg.AutoTeardown, cfg.TeardownStateDir)
 	}
 }

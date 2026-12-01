@@ -459,3 +459,39 @@ func (s *Store) ListRuns(username, submissionID string) []RunSummary {
 	})
 	return out
 }
+
+// RunRef names one run of a submission.
+type RunRef struct {
+	Token    string
+	Role     string
+	Username string
+}
+
+// SubmissionRuns returns the submission's latest run per (role, username) —
+// e.g. its server VM run and each provider's client VM run — so later
+// phases (the VM teardown) can report on the panels that show them. Works
+// after a restart for a persistent store.
+func (s *Store) SubmissionRuns(submissionID string) []RunRef {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if submissionID == "" {
+		return nil
+	}
+	type key struct{ role, user string }
+	latest := map[key]*Session{}
+	for _, r := range s.sessions {
+		if r.SubmissionID != submissionID {
+			continue
+		}
+		k := key{r.Role, strings.ToLower(r.Username)}
+		if cur, ok := latest[k]; !ok || r.CreatedAt.After(cur.CreatedAt) {
+			latest[k] = r
+		}
+	}
+	out := make([]RunRef, 0, len(latest))
+	for _, r := range latest {
+		out = append(out, RunRef{Token: r.Token, Role: r.Role, Username: r.Username})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Token < out[j].Token })
+	return out
+}

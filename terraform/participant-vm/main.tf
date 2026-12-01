@@ -1,6 +1,8 @@
 locals {
   # The VM itself is named exactly participant_name (p3dx-fl-<submission>),
-  # so it reads the same in every participant's portal. Everything else
+  # so it reads the same in every participant's portal — unless
+  # vm_name_override is set (client VMs: FL-VM, the only name the provider's
+  # Azure policy allows). Everything else
   # keeps a role-distinguished prefix, plus instance_key: a submission's
   # providers share participant_name, and two of them deploying into one
   # subscription must not collide on the resource group name.
@@ -26,30 +28,44 @@ locals {
 }
 
 resource "azurerm_resource_group" "this" {
+  count    = var.existing_resource_group == "" ? 1 : 0
   name     = "rg-${local.name_prefix}"
   location = var.location
   tags     = local.tags
 }
 
+# Either an existing resource group (the provider's own, or the platform's
+# AZURE_SERVER_RESOURCE_GROUP) or a new one per VM.
+data "azurerm_resource_group" "existing" {
+  count = var.existing_resource_group == "" ? 0 : 1
+  name  = var.existing_resource_group
+}
+
+locals {
+  rg_name     = var.existing_resource_group == "" ? azurerm_resource_group.this[0].name : data.azurerm_resource_group.existing[0].name
+  rg_location = var.existing_resource_group == "" ? azurerm_resource_group.this[0].location : data.azurerm_resource_group.existing[0].location
+  vm_name     = var.vm_name_override == "" ? var.participant_name : var.vm_name_override
+}
+
 resource "azurerm_virtual_network" "this" {
   name                = "${local.name_prefix}-vnet"
   address_space       = [var.vnet_address_space]
-  location            = azurerm_resource_group.this.location
-  resource_group_name = azurerm_resource_group.this.name
+  location            = local.rg_location
+  resource_group_name = local.rg_name
   tags                = local.tags
 }
 
 resource "azurerm_subnet" "this" {
   name                 = "default"
-  resource_group_name  = azurerm_resource_group.this.name
+  resource_group_name  = local.rg_name
   virtual_network_name = azurerm_virtual_network.this.name
   address_prefixes     = [var.subnet_prefix]
 }
 
 resource "azurerm_network_security_group" "this" {
   name                = "${local.name_prefix}-nsg"
-  location            = azurerm_resource_group.this.location
-  resource_group_name = azurerm_resource_group.this.name
+  location            = local.rg_location
+  resource_group_name = local.rg_name
   tags                = local.tags
 
   security_rule {
@@ -96,8 +112,8 @@ resource "azurerm_subnet_network_security_group_association" "this" {
 resource "azurerm_public_ip" "this" {
   count               = var.enable_public_ip ? 1 : 0
   name                = "${local.name_prefix}-pip"
-  location            = azurerm_resource_group.this.location
-  resource_group_name = azurerm_resource_group.this.name
+  location            = local.rg_location
+  resource_group_name = local.rg_name
   allocation_method   = "Static"
   sku                 = "Standard"
   tags                = local.tags
@@ -105,8 +121,8 @@ resource "azurerm_public_ip" "this" {
 
 resource "azurerm_network_interface" "this" {
   name                = "${local.name_prefix}-nic"
-  location            = azurerm_resource_group.this.location
-  resource_group_name = azurerm_resource_group.this.name
+  location            = local.rg_location
+  resource_group_name = local.rg_name
   tags                = local.tags
 
   ip_configuration {
@@ -118,10 +134,10 @@ resource "azurerm_network_interface" "this" {
 }
 
 resource "azurerm_linux_virtual_machine" "this" {
-  name                            = var.participant_name
-  computer_name                   = var.participant_name
-  resource_group_name             = azurerm_resource_group.this.name
-  location                        = azurerm_resource_group.this.location
+  name                            = local.vm_name
+  computer_name                   = local.vm_name
+  resource_group_name             = local.rg_name
+  location                        = local.rg_location
   size                            = var.vm_size
   admin_username                  = var.admin_username
   network_interface_ids           = [azurerm_network_interface.this.id]
@@ -155,13 +171,14 @@ resource "azurerm_linux_virtual_machine" "this" {
 # (see templates/lookup-output-owner.sh) — an empty result just means the
 # client image gets built but not started, with a WARNING explaining why.
 data "external" "output_owner" {
-  count = var.role == "data-provider" ? 1 : 0
+  # Not read on teardown: destroy needs no output-owner IP.
+  count = var.role == "data-provider" && !var.destroying ? 1 : 0
 
   program = ["bash", "${path.module}/templates/lookup-output-owner.sh", var.gov_layer_url, var.gov_layer_token]
 }
 
 locals {
-  output_owner_ip = var.role == "data-provider" ? try(data.external.output_owner[0].result.ip_address, "") : ""
+  output_owner_ip = var.role == "data-provider" && !var.destroying ? try(data.external.output_owner[0].result.ip_address, "") : ""
 }
 
 # Installs Docker on the VM and builds+starts the right Flotilla image for

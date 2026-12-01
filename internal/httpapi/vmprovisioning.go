@@ -32,7 +32,7 @@ func normalizeRole(role string) string {
 }
 
 // POST /p3dx/vm-provisioning/auto-create — kicks off fully automated VM
-// creation on the backend (device-code Azure login + Terraform). Responds
+// creation on the backend (Azure access from config or gov_layer + Terraform). Responds
 // immediately with a token identifying this run; progress streams over
 // GET /vm-provisioning/stream.
 func (s *Server) postAutoCreate(w http.ResponseWriter, r *http.Request) {

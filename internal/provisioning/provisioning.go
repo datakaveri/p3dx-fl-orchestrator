@@ -1,21 +1,28 @@
-// Package provisioning does fully automated VM creation: it runs
-// `az login --use-device-code` in an isolated Azure CLI config (so concurrent
-// participants never collide), then runs the same terraform/participant-vm
-// config deploy.sh uses — but as a child process here, driven by that
-// participant's own freshly-authenticated Azure CLI session, so the VM lands
-// in *their* Azure subscription without them running anything locally.
+// Package provisioning does fully automated VM creation: it runs the same
+// terraform/participant-vm config deploy.sh uses, as a child process in an
+// isolated per-run directory, with no interactive Azure sign-in.
 //
-// This deliberately does NOT use the browser's MSAL access token: Terraform's
-// azurerm provider has no supported "hand me a bearer token" auth mode (its
-// options are Azure CLI, a Service Principal, Managed Identity, or OIDC
-// federation) — Azure CLI is the one that actually works here, so the device
-// code is a second, separate Azure sign-in from the MSAL identity check the
-// participant already did.
+// Terraform's azurerm provider has no "hand me a bearer token" auth mode
+// (its options are Azure CLI, a service principal, managed identity or OIDC
+// federation), so each role authenticates differently:
+//
+//   - The FL server VM ("user" role) is created in the platform's own
+//     subscription with our Entra app's client credentials (config
+//     AZURE_SERVER_*), which azurerm reads natively from ARM_CLIENT_ID /
+//     ARM_CLIENT_SECRET / ARM_TENANT_ID / ARM_SUBSCRIPTION_ID.
+//   - A client VM ("data-provider" role) is created in the provider's own
+//     tenant, subscription and existing resource group with the short-lived
+//     ARM access token they pasted at contract signing (stored by gov_layer,
+//     fetched per run). azurerm's Azure CLI auth shells out to `az`, so the
+//     run puts cmd/az-shim first on PATH as "az"; it answers azurerm's few
+//     `az` calls with that token. The token lives only in the run's temp
+//     dir (0600) and is never logged.
 //
 // Ported from p3dx-aaa/src/services/vmAutoProvision.service.js.
 package provisioning
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -27,6 +34,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/azuretarget"
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/config"
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/flauto"
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/postapply"
@@ -39,11 +47,20 @@ import (
 // from) and a flauto.Manager (so the owner/provider VM registration chains
 // into the post-provisioning FL auto-start).
 type Provisioner struct {
-	cfg   *config.Config
-	store *vmsession.Store
-	flow  *flauto.Manager
-	creds *vmcred.Store
-	post  *postapply.Runner
+	cfg    *config.Config
+	store  *vmsession.Store
+	flow   *flauto.Manager
+	creds  *vmcred.Store
+	post   *postapply.Runner
+	azure  AzureAccessSource // data providers' stored Azure access (gov_layer)
+	target TargetDiscoverer  // where a provider's token can create a VM (ARM); nil = azuretarget.New()
+	// serverTarget finds the platform app's subscription and resource group
+	// from its own token when AZURE_SERVER_SUBSCRIPTION_ID /
+	// AZURE_SERVER_RESOURCE_GROUP are blank (stubbed in tests); the result is
+	// cached in serverTgt.
+	serverTarget   func(ctx context.Context, tenantID, clientID, clientSecret, subID string) (*azuretarget.Target, error)
+	serverTargetMu sync.Mutex
+	serverTgt      *azuretarget.Target
 
 	// tfDir is the participant-vm terraform root, now local to this service
 	// (see config.TerraformDir).
@@ -69,18 +86,21 @@ type Provisioner struct {
 	privateKeys map[string]string // provisioning token -> PEM text, cleared on first download
 }
 
-func New(cfg *config.Config, store *vmsession.Store, flow *flauto.Manager, creds *vmcred.Store, post *postapply.Runner) *Provisioner {
+func New(cfg *config.Config, store *vmsession.Store, flow *flauto.Manager, creds *vmcred.Store, post *postapply.Runner, azure AzureAccessSource) *Provisioner {
 	return &Provisioner{
-		cfg:                 cfg,
-		store:               store,
-		flow:                flow,
-		creds:               creds,
-		post:                post,
-		tfDir:               cfg.TerraformDir,
-		repoRoot:            filepath.Dir(cfg.ServiceRoot),
-		provisioningLogDir:  filepath.Join(cfg.ServiceRoot, "logs", "vm-provisioning"),
-		pluginCacheDir:      filepath.Join(cfg.TerraformDir, ".terraform-plugin-cache"),
-		privateKeys:         make(map[string]string),
+		azure:              azure,
+		target:             azuretarget.New(),
+		serverTarget:       findServerTarget,
+		cfg:                cfg,
+		store:              store,
+		flow:               flow,
+		creds:              creds,
+		post:               post,
+		tfDir:              cfg.TerraformDir,
+		repoRoot:           filepath.Dir(cfg.ServiceRoot),
+		provisioningLogDir: filepath.Join(cfg.ServiceRoot, "logs", "vm-provisioning"),
+		pluginCacheDir:     filepath.Join(cfg.TerraformDir, ".terraform-plugin-cache"),
+		privateKeys:        make(map[string]string),
 	}
 }
 
@@ -149,6 +169,39 @@ func instanceKey(role, username string) string {
 	return key
 }
 
+// InstanceKey is instanceKey for other packages (teardown maps a provider's
+// state dir back to their username with it).
+func InstanceKey(role, username string) string { return instanceKey(role, username) }
+
+// StateKey is the state dir name of one run under
+// terraform.tfstate.d/<VMName>/: the role, plus "-<instance key>" for a
+// data provider.
+func StateKey(role, username string) string {
+	if k := instanceKey(role, username); k != "" {
+		return role + "-" + k
+	}
+	return role
+}
+
+// commonTFVars are the non-secret TF_VAR values every run (and its
+// teardown) passes regardless of role.
+func (p *Provisioner) commonTFVars() map[string]string {
+	vars := map[string]string{}
+	if p.cfg.GHCRNamespace != "" {
+		vars["TF_VAR_ghcr_namespace"] = p.cfg.GHCRNamespace
+	}
+	// Flotilla join gateway: the server VM's gateway verifies tokens from
+	// this P3DX Keycloak realm. No secret is passed to terraform.
+	vars["TF_VAR_keycloak_issuer"] = strings.TrimRight(p.cfg.KeycloakBaseURL, "/") + "/realms/" + p.cfg.KeycloakRealm
+	if v := os.Getenv("GATEWAY_KEYCLOAK_JWKS_URL"); v != "" {
+		vars["TF_VAR_keycloak_jwks_url"] = v
+	}
+	if v := os.Getenv("GATEWAY_IMAGE"); v != "" {
+		vars["TF_VAR_gateway_image"] = v
+	}
+	return vars
+}
+
 func slugify(name string) string {
 	slug := strings.ToLower(strings.TrimSpace(name))
 	slug = slugRe.ReplaceAllString(slug, "-")
@@ -179,25 +232,6 @@ func (e *eventLogger) emit(step, command, status, message string) {
 		extra = fmt.Sprintf(" (%s)", message)
 	}
 	fmt.Printf("[vm-auto-provision] %s: %s — %s%s\n", e.username, step, status, extra)
-}
-
-var deviceCodeLineRe = regexp.MustCompile(`(?i)devicelogin|enter the code`)
-
-// deviceCodeLogin runs the device-code login, streaming the code/URL out as a
-// provisioning event the moment Azure CLI prints it.
-func (p *Provisioner) deviceCodeLogin(env []string, ev *eventLogger) error {
-	announced := false
-	args := []string{"login", "--use-device-code"}
-	if p.cfg.AzureTenantID != "" {
-		args = append(args, "--tenant", p.cfg.AzureTenantID)
-	}
-	_, _, err := runCommand("az", args, "", env, func(line string) {
-		if !announced && deviceCodeLineRe.MatchString(line) {
-			announced = true
-			ev.emit("Azure device login", "", "running", line)
-		}
-	})
-	return err
 }
 
 // copyTerraformSource copies just the terraform *source* (not state, not
@@ -272,13 +306,13 @@ type RunAutoProvisionInput struct {
 	CredentialID string // data-provider: the claimed VM credential to deliver
 }
 
-// RunAutoProvision runs the full device-code-login + terraform-apply flow.
+// RunAutoProvision runs the full Azure-access + terraform-apply flow.
 // Meant to be called in a goroutine — it blocks until the run finishes or
 // fails, emitting events throughout to p.store.
 func (p *Provisioner) RunAutoProvision(in RunAutoProvisionInput) {
 	if _, loaded := p.activeRunKeys.LoadOrStore(in.RunKey, struct{}{}); loaded {
 		p.store.AppendEvent(in.Token, "Starting", "", "error",
-			"A provisioning run for you is already in progress — check for an earlier device code rather than starting a new one.")
+			"A provisioning run for you is already in progress — follow that one rather than starting a new one.")
 		return
 	}
 	defer p.activeRunKeys.Delete(in.RunKey)
@@ -344,7 +378,7 @@ func (p *Provisioner) RunAutoProvision(in RunAutoProvisionInput) {
 			fmt.Sprintf(`Provisioning VM "%s" for %s (%s) in dry-run mode.`, participantName, in.Username, in.Role))
 	} else {
 		ev.emit("Starting", "", "running",
-			fmt.Sprintf(`Provisioning VM "%s" for %s (%s) — this needs one more Azure sign-in for Terraform itself.`, participantName, in.Username, in.Role))
+			fmt.Sprintf(`Provisioning VM "%s" for %s (%s).`, participantName, in.Username, in.Role))
 	}
 
 	var err error
@@ -355,41 +389,24 @@ func (p *Provisioner) RunAutoProvision(in RunAutoProvisionInput) {
 	}
 
 	env := mergeEnv(mergeMaps(baseEnvOverrides(), map[string]string{
-		"AZURE_CONFIG_DIR": filepath.Join(workDir, "azure-config"),
 		"TF_IN_AUTOMATION": "1",
 	}))
 
-	createdBy := "dry-run"
+	var az *azureRun
 	if dryRun {
 		// "ok", not "skipped": the UI's STEP_ICON has no icon for "skipped".
-		ev.emit("Azure device login", "", "ok",
-			fmt.Sprintf("Dry run: using existing VM %s — no Azure sign-in, no VM creation", dryRunHost))
+		ev.emit("Azure access", "", "ok",
+			fmt.Sprintf("Dry run: using existing VM %s — no Azure access, no VM creation", dryRunHost))
 	} else {
-		ev.emit("Azure device login", "az login --use-device-code", "running", "Waiting for you to sign in via the code above...")
-		if err := p.deviceCodeLogin(env, ev); err != nil {
-			p.fail(ev, logName, applyOutputLines, err)
-			return
-		}
-		ev.emit("Azure device login", "", "ok", "Signed in")
-
-		accountJSON, _, err := runCommand("az", []string{"account", "show", "-o", "json"}, "", env, nil)
+		ev.emit("Azure access", "", "running", "")
+		az, err = p.prepareAzure(in, workDir, baseEnvOverrides()["PATH"], time.Now())
 		if err != nil {
+			ev.emit("Azure access", "", "error", err.Error())
 			p.fail(ev, logName, applyOutputLines, err)
 			return
 		}
-		var account struct {
-			ID   string `json:"id"`
-			Name string `json:"name"`
-			User struct {
-				Name string `json:"name"`
-			} `json:"user"`
-		}
-		if err := json.Unmarshal([]byte(accountJSON), &account); err != nil {
-			p.fail(ev, logName, applyOutputLines, err)
-			return
-		}
-		ev.emit("Azure account", "", "ok", fmt.Sprintf(`Using subscription "%s" (%s)`, account.Name, account.ID))
-		createdBy = orDefault(account.User.Name, account.ID)
+		ev.emit("Azure access", "", "ok", az.accessMessage)
+		ev.emit("Azure account", "", "ok", az.accountMessage)
 	}
 
 	keyPath = filepath.Join(workDir, "id_ed25519")
@@ -404,7 +421,7 @@ func (p *Provisioner) RunAutoProvision(in RunAutoProvisionInput) {
 		"TF_VAR_role":                 in.Role,
 		"TF_VAR_participant_name":     participantName,
 		"TF_VAR_instance_key":         instKey,
-		"TF_VAR_created_by":           createdBy,
+		"TF_VAR_created_by":           "dry-run", // real runs: replaced from az.env
 		"TF_VAR_ssh_public_key_path":  keyPath + ".pub",
 		"TF_VAR_ssh_private_key_path": keyPath,
 	}
@@ -412,24 +429,15 @@ func (p *Provisioner) RunAutoProvision(in RunAutoProvisionInput) {
 		tfOverrides["TF_VAR_existing_vm_ip"] = dryRunHost
 		tfOverrides["TF_VAR_admin_username"] = p.cfg.SSHUser
 	}
+	for k, v := range p.commonTFVars() {
+		tfOverrides[k] = v
+	}
 	// Lets the VM `docker login ghcr.io` and pull the pre-built
 	// flotilla-server/client/session images instead of git-cloning and
 	// building from source. Falls back to variables.tf's own defaults if
 	// unset here.
-	if p.cfg.GHCRNamespace != "" {
-		tfOverrides["TF_VAR_ghcr_namespace"] = p.cfg.GHCRNamespace
-	}
 	if p.cfg.GHCRPullToken != "" {
 		tfOverrides["TF_VAR_ghcr_token"] = p.cfg.GHCRPullToken
-	}
-	// Flotilla join gateway: the server VM's gateway verifies tokens from
-	// this P3DX Keycloak realm. No secret is passed to terraform.
-	tfOverrides["TF_VAR_keycloak_issuer"] = strings.TrimRight(p.cfg.KeycloakBaseURL, "/") + "/realms/" + p.cfg.KeycloakRealm
-	if v := os.Getenv("GATEWAY_KEYCLOAK_JWKS_URL"); v != "" {
-		tfOverrides["TF_VAR_keycloak_jwks_url"] = v
-	}
-	if v := os.Getenv("GATEWAY_IMAGE"); v != "" {
-		tfOverrides["TF_VAR_gateway_image"] = v
 	}
 
 	// Runs in a private copy of the terraform config so this run's
@@ -453,11 +461,38 @@ func (p *Provisioner) RunAutoProvision(in RunAutoProvisionInput) {
 		p.fail(ev, logName, applyOutputLines, err)
 		return
 	}
+	// run.json next to the state: who this VM is for and the non-secret
+	// TF_VAR values it was created with, so teardown (terraform destroy)
+	// can run against this state later with the very same values.
+	runVars := map[string]string{}
+	for k, v := range tfOverrides {
+		runVars[k] = v
+	}
+	if az != nil {
+		for k, v := range az.env {
+			runVars[k] = v
+		}
+	}
+	if err := writeRunInfo(filepath.Dir(statePath), RunInfo{
+		SubmissionID: in.SubmissionID, Role: in.Role, Username: in.Username,
+		StateKey: stateKey, TFVars: persistableTFVars(runVars),
+	}); err != nil {
+		log.Printf("[vm-auto-provision] %s: could not write %s: %v", in.Username, RunInfoFile, err)
+	}
 	tfOverrides["TF_PLUGIN_CACHE_DIR"] = p.pluginCacheDir
-	tfEnv := mergeEnv(mergeMaps(baseEnvOverrides(), mergeMaps(tfOverrides, map[string]string{
-		"AZURE_CONFIG_DIR": filepath.Join(workDir, "azure-config"),
-		"TF_IN_AUTOMATION": "1",
-	})))
+	tfOverrides["TF_IN_AUTOMATION"] = "1"
+	var tfEnv []string
+	if az == nil {
+		tfEnv = mergeEnv(mergeMaps(baseEnvOverrides(), tfOverrides))
+	} else {
+		// This run's Azure auth (ARM_*, the az shim's PATH) wins, and any
+		// other inherited Azure credential is dropped so azurerm can't pick
+		// a different auth method (or identity) than the one set up here.
+		tfEnv = stripEnv(mergeEnv(mergeMaps(mergeMaps(baseEnvOverrides(), tfOverrides), az.env)), func(key string) bool {
+			_, ours := az.env[key]
+			return !ours && isConflictingAzureAuthVar(key)
+		})
+	}
 
 	ev.emit("Preparing Terraform config", "", "running", "Setting up an isolated working directory for this run")
 	runTfDir, err := p.copyTerraformSource(workDir, dryRun)
@@ -513,9 +548,15 @@ func (p *Provisioner) RunAutoProvision(in RunAutoProvisionInput) {
 		return
 	}
 	var outputs struct {
-		SSHCommand    struct{ Value string `json:"value"` } `json:"ssh_command"`
-		VMName        struct{ Value string `json:"value"` } `json:"vm_name"`
-		PublicIP      struct{ Value string `json:"value"` } `json:"public_ip_address"`
+		SSHCommand struct {
+			Value string `json:"value"`
+		} `json:"ssh_command"`
+		VMName struct {
+			Value string `json:"value"`
+		} `json:"vm_name"`
+		PublicIP struct {
+			Value string `json:"value"`
+		} `json:"public_ip_address"`
 	}
 	_ = json.Unmarshal([]byte(outputsJSON), &outputs)
 

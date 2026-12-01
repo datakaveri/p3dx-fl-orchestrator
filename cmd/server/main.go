@@ -1,5 +1,5 @@
 // Command server is the fl-orchestrator entry point. It owns Azure/Terraform
-// VM provisioning (device-code login + `terraform apply` against the
+// VM provisioning (`terraform apply`, no interactive Azure sign-in, against the
 // terraform/ directory bundled alongside this service) and the post-flow
 // that auto-starts FL training once every expected provider has connected —
 // pulled out of p3dx-aaa into its own process/port (3002 by default).

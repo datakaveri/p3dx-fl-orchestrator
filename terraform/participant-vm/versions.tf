@@ -11,8 +11,11 @@ terraform {
 
   required_providers {
     azurerm = {
-      source  = "hashicorp/azurerm"
-      version = "~> 4.0"
+      source = "hashicorp/azurerm"
+      # Pinned: client VMs authenticate through the az shim (cmd/az-shim),
+      # which mimics exactly the Azure CLI calls this version's go-azure-sdk
+      # makes. Re-check the shim before bumping.
+      version = "= 4.81.0"
     }
     null = {
       source  = "hashicorp/null"
@@ -25,10 +28,18 @@ terraform {
   }
 }
 
-# Auth comes from the caller's own `az login` session (or ARM_* env vars /
-# a service principal). Each participant runs this against their own
-# subscription — nothing here assumes shared access.
+# Auth comes from the environment; nothing here holds a credential.
+#   - FL server VM ("user"), run by the orchestrator: the platform's own
+#     Entra app as a service principal (ARM_CLIENT_ID / ARM_CLIENT_SECRET /
+#     ARM_TENANT_ID / ARM_SUBSCRIPTION_ID), in our subscription.
+#   - Client VMs ("data-provider"), run by the orchestrator: Azure CLI auth,
+#     answered by a per-run az shim that returns the provider's stored,
+#     short-lived ARM token for their own subscription/resource group.
+#   - deploy.sh's manual flow: your own `az login` session.
+# resource_provider_registrations = "none": a provider's token is limited
+# to one resource group and cannot register resource providers.
 provider "azurerm" {
   features {}
-  subscription_id = var.subscription_id
+  subscription_id                 = var.subscription_id
+  resource_provider_registrations = "none"
 }
