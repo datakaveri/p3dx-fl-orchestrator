@@ -41,6 +41,18 @@ variable "created_by" {
   default     = null
 }
 
+variable "existing_resource_group" {
+  description = "Name of an existing resource group to deploy into (its location is used). Empty = create rg-<name prefix> in var.location. The orchestrator sets it for client VMs (the provider's own resource group) and, if AZURE_SERVER_RESOURCE_GROUP is set, for the server VM."
+  type        = string
+  default     = ""
+}
+
+variable "vm_name_override" {
+  description = "VM name (and computer name) to use instead of participant_name. The orchestrator sets FL-VM for client VMs: the providers' Azure policy only allows a VM of that name."
+  type        = string
+  default     = ""
+}
+
 variable "location" {
   description = "Azure region to deploy into."
   type        = string
