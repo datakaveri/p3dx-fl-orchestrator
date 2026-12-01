@@ -34,6 +34,9 @@ type FLRunConfig struct {
 // Client talks to gov_layer at BaseURL (e.g. http://localhost:8083/api/v1).
 type Client struct {
 	baseURL string
+	// rootURL is gov_layer's server root (no /api/v1), where its /p3dx/internal
+	// routes live; see SetRootURL.
+	rootURL string
 	token   TokenFunc
 	http    *http.Client
 }
@@ -41,8 +44,17 @@ type Client struct {
 func New(baseURL string, token TokenFunc) *Client {
 	return &Client{
 		baseURL: strings.TrimRight(baseURL, "/"),
+		rootURL: strings.TrimSuffix(strings.TrimRight(baseURL, "/"), "/api/v1"),
 		token:   token,
 		http:    &http.Client{Timeout: 30 * time.Second},
+	}
+}
+
+// SetRootURL sets gov_layer's server root (AAA_URL, no /api/v1), where the
+// /p3dx/internal routes are mounted. Defaults to the base URL minus /api/v1.
+func (c *Client) SetRootURL(root string) {
+	if root = strings.TrimRight(root, "/"); root != "" {
+		c.rootURL = root
 	}
 }
 
@@ -283,4 +295,79 @@ func (c *Client) signaturesMatch(ctx context.Context, contractID string) (bool, 
 		return false, fmt.Errorf("gov_layer contract signatures: %w", err)
 	}
 	return body.Signatures == "matching", nil
+}
+
+// ErrAzureAccessNotFound: gov_layer holds no Azure access for this provider
+// and submission (404 AZURE_ACCESS_NOT_FOUND: no contract, not a party, or
+// the provider never submitted it).
+var ErrAzureAccessNotFound = errors.New("gov_layer has no Azure access for this provider")
+
+// AzureAccess is what an FL data provider submitted at contract signing for
+// their client VM: a short-lived ARM access token (its subscription and
+// resource group are discovered from the token, see internal/azuretarget).
+// AccessToken is a bearer secret — never log it or print the struct.
+type AzureAccess struct {
+	TenantID    string
+	VMSize      string
+	AccessToken string
+	ExpiresAt   time.Time // zero when gov_layer did not report one
+}
+
+// String keeps the token out of any accidental %v / %+v.
+func (a AzureAccess) String() string {
+	return fmt.Sprintf("AzureAccess{tenant %s, vm size %s, token <redacted>}", a.TenantID, a.VMSize)
+}
+
+// AzureAccess fetches one provider's stored Azure access for a submission
+// (GET {root}/p3dx/internal/fl/azure-access/{submissionID}?provider=<username>,
+// service token). A 404 wraps ErrAzureAccessNotFound.
+func (c *Client) AzureAccess(ctx context.Context, submissionID, providerUsername string) (*AzureAccess, error) {
+	tok, err := c.token()
+	if err != nil {
+		return nil, err
+	}
+	u := c.rootURL + "/p3dx/internal/fl/azure-access/" + url.PathEscape(submissionID) +
+		"?provider=" + url.QueryEscape(providerUsername)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("gov_layer azure access: %w", err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, fmt.Errorf("%w (submission %s, provider %s)", ErrAzureAccessNotFound, submissionID, providerUsername)
+	}
+	if resp.StatusCode != http.StatusOK {
+		// The error body never carries the token; still, only its error code is kept.
+		var e struct {
+			Error string `json:"error"`
+		}
+		_ = json.Unmarshal(raw, &e)
+		return nil, fmt.Errorf("gov_layer azure access returned %d %s", resp.StatusCode, e.Error)
+	}
+	var body struct {
+		Status      string `json:"status"`
+		TenantID    string `json:"tenant_id"`
+		VMSize      string `json:"vm_size"`
+		AccessToken string `json:"access_token"`
+		ExpiresAt   string `json:"expires_at"`
+	}
+	if err := json.Unmarshal(raw, &body); err != nil {
+		return nil, errors.New("gov_layer azure access: malformed response")
+	}
+	if body.Status != "SUCCESS" || body.AccessToken == "" {
+		return nil, fmt.Errorf("gov_layer azure access: unexpected response (status %q)", body.Status)
+	}
+	a := &AzureAccess{TenantID: body.TenantID, VMSize: body.VMSize, AccessToken: body.AccessToken}
+	if body.ExpiresAt != "" {
+		if t, err := time.Parse(time.RFC3339, body.ExpiresAt); err == nil {
+			a.ExpiresAt = t
+		}
+	}
+	return a, nil
 }

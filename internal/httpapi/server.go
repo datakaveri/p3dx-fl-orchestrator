@@ -1,5 +1,6 @@
 // Package httpapi is the fl-orchestrator REST API: VM auto-provisioning
-// (Azure device-code login + terraform apply), the SSE progress stream, and
+// (terraform apply with the platform's Azure app or a provider's stored
+// Azure token), the SSE progress stream, and
 // the internal register-expected-providers hook p3dx-aaa's
 // /gov/start-fl-session calls into. Mounted under /p3dx, matching the paths
 // these endpoints had when they lived inside p3dx-aaa, so only the host in
@@ -79,6 +80,9 @@ func New(cfg *config.Config) *Server {
 	// Sessions run with their contract's fl_config; an unreadable contract or
 	// a missing/out-of-range fl_config blocks the session.
 	gov := govclient.New(cfg.GovLayerURL, tokens.Token)
+	// gov_layer's /p3dx/internal routes (e.g. FL providers' Azure access)
+	// live at its server root, AAA_URL.
+	gov.SetRootURL(cfg.AAAURL)
 	flow.SetFLConfigSource(gov)
 	// Runs reloaded from disk keep receiving their submission's FL events
 	// (training rounds, session finished, output collected).
@@ -86,7 +90,7 @@ func New(cfg *config.Config) *Server {
 		flow.RegisterProviderToken(submissionID, token)
 	}
 	creds := vmcred.NewStore(cfg.VMCredentialClaimTTL)
-	prov := provisioning.New(cfg, store, flow, creds, postapply.New(cfg, tokens, ca, gov))
+	prov := provisioning.New(cfg, store, flow, creds, postapply.New(cfg, tokens, ca, gov), gov)
 	return &Server{cfg: cfg, store: store, flow: flow, prov: prov, creds: creds, gov: gov, ca: ca}
 }
 

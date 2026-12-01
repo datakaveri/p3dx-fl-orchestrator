@@ -35,10 +35,25 @@ type Config struct {
 	GHCRNamespace string
 	GHCRPullToken string
 
-	// AzureTenantID (AZURE_TENANT_ID), when set, pins the device-code login to
-	// this Microsoft Entra tenant (`az login --tenant`), so a personal Microsoft
-	// account sharing the same email can't be picked instead of the work one.
-	AzureTenantID string
+	// The platform's own Entra app (client credentials), used for the FL
+	// server VM ("user" role), which lands in our subscription. Passed to
+	// terraform as ARM_CLIENT_ID / ARM_CLIENT_SECRET / ARM_TENANT_ID /
+	// ARM_SUBSCRIPTION_ID. AzureServerResourceGroup (optional) names an
+	// existing resource group to deploy into; empty = terraform creates one.
+	AzureServerClientID       string // AZURE_SERVER_CLIENT_ID
+	AzureServerClientSecret   string // AZURE_SERVER_CLIENT_SECRET
+	AzureServerTenantID       string // AZURE_SERVER_TENANT_ID
+	AzureServerSubscriptionID string // AZURE_SERVER_SUBSCRIPTION_ID
+	AzureServerResourceGroup  string // AZURE_SERVER_RESOURCE_GROUP
+
+	// AzShimPath (AZ_SHIM_PATH, default <ServiceRoot>/bin/az-shim) is the
+	// cmd/az-shim binary: a fake `az` that hands terraform a data provider's
+	// stored ARM token when it creates their client VM.
+	AzShimPath string
+	// AzureVMName (AZURE_VM_NAME, default "FL-VM") is the Azure name of every
+	// VM the orchestrator creates, server and client: the resource-group
+	// policy from the Azure setup only allows that one name.
+	AzureVMName string
 
 	// TerraformDir is the participant-vm terraform root, local to this
 	// service now (moved in from the workspace-root terraform/ directory).
@@ -137,7 +152,13 @@ func Load() *Config {
 		GHCRNamespace: os.Getenv("GHCR_NAMESPACE"),
 		GHCRPullToken: os.Getenv("GHCR_PULL_TOKEN"),
 
-		AzureTenantID: strings.TrimSpace(os.Getenv("AZURE_TENANT_ID")),
+		AzureServerClientID:       strings.TrimSpace(os.Getenv("AZURE_SERVER_CLIENT_ID")),
+		AzureServerClientSecret:   strings.TrimSpace(os.Getenv("AZURE_SERVER_CLIENT_SECRET")),
+		AzureServerTenantID:       strings.TrimSpace(os.Getenv("AZURE_SERVER_TENANT_ID")),
+		AzureServerSubscriptionID: strings.TrimSpace(os.Getenv("AZURE_SERVER_SUBSCRIPTION_ID")),
+		AzureServerResourceGroup:  strings.TrimSpace(os.Getenv("AZURE_SERVER_RESOURCE_GROUP")),
+		AzShimPath:                resolvePath(root, getEnv("AZ_SHIM_PATH", filepath.Join("bin", "az-shim"))),
+		AzureVMName:               strings.TrimSpace(getEnv("AZURE_VM_NAME", "FL-VM")),
 
 		TerraformDir: getEnv("TERRAFORM_DIR", filepath.Join(root, "terraform", "participant-vm")),
 		ServiceRoot:  root,
@@ -203,6 +224,22 @@ func ParseDryRunVMs(raw string) (map[string]string, error) {
 		out[role] = host
 	}
 	return out, nil
+}
+
+// resolvePath makes a relative path relative to the service root.
+func resolvePath(root, p string) string {
+	if filepath.IsAbs(p) {
+		return p
+	}
+	return filepath.Join(root, p)
+}
+
+// AzureServerConfigured reports whether the platform's Entra app for the
+// server VM is configured. AZURE_SERVER_SUBSCRIPTION_ID is optional: when
+// blank, the one subscription the app can see is used.
+func (c *Config) AzureServerConfigured() bool {
+	return c.AzureServerClientID != "" && c.AzureServerClientSecret != "" &&
+		c.AzureServerTenantID != ""
 }
 
 func getEnv(key, fallback string) string {
