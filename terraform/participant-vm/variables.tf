@@ -224,3 +224,9 @@ variable "gateway_client_roles" {
   type        = string
   default     = "provider"
 }
+
+variable "destroying" {
+  description = "Set by the orchestrator's teardown (terraform destroy against a finished run's state): skips data sources that only creation needs (the output-owner lookup against gov_layer)."
+  type        = bool
+  default     = false
+}

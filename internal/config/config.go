@@ -120,6 +120,14 @@ type Config struct {
 	// run's role picks the host. Empty = normal runs.
 	DryRunVMs map[string]string
 
+	// AutoTeardown (AUTO_TEARDOWN, default true): delete a session's VMs
+	// (terraform destroy per run) once it is over — after its output is
+	// collected, or right away when it failed. Never in dry-run mode.
+	AutoTeardown bool
+	// TeardownStateDir (TEARDOWN_STATE_DIR, default <ServiceRoot>/state/teardown)
+	// holds one teardown record per submission (<submission>.json).
+	TeardownStateDir string
+
 	VMCredentialClaimTTL time.Duration // VM_CREDENTIAL_CLAIM_TTL (default 30m)
 	OwnerWaitTimeout     time.Duration // OWNER_WAIT_TIMEOUT (default 45m)
 	GatewayReadyTimeout  time.Duration // GATEWAY_READY_TIMEOUT (default 5m)
@@ -189,6 +197,9 @@ func Load() *Config {
 
 		DryRunVMs: dryRunVMs,
 
+		AutoTeardown:     getEnvBool("AUTO_TEARDOWN", true),
+		TeardownStateDir: resolvePath(root, getEnv("TEARDOWN_STATE_DIR", filepath.Join("state", "teardown"))),
+
 		VMCredentialClaimTTL: getEnvDuration("VM_CREDENTIAL_CLAIM_TTL", 30*time.Minute),
 		OwnerWaitTimeout:     getEnvDuration("OWNER_WAIT_TIMEOUT", 45*time.Minute),
 		GatewayReadyTimeout:  getEnvDuration("GATEWAY_READY_TIMEOUT", 5*time.Minute),
@@ -254,6 +265,19 @@ func getEnvInt(key string, fallback int) int {
 		return v
 	}
 	return fallback
+}
+
+func getEnvBool(key string, fallback bool) bool {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	v, err := strconv.ParseBool(raw)
+	if err != nil {
+		log.Printf("[config] %s=%q is not a boolean — using %t", key, raw, fallback)
+		return fallback
+	}
+	return v
 }
 
 func getEnvDuration(key string, fallback time.Duration) time.Duration {

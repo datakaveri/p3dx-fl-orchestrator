@@ -169,7 +169,22 @@ func instanceKey(role, username string) string {
 	return key
 }
 
-// commonTFVars are the non-secret TF_VAR values every run passes regardless of role.
+// InstanceKey is instanceKey for other packages (teardown maps a provider's
+// state dir back to their username with it).
+func InstanceKey(role, username string) string { return instanceKey(role, username) }
+
+// StateKey is the state dir name of one run under
+// terraform.tfstate.d/<VMName>/: the role, plus "-<instance key>" for a
+// data provider.
+func StateKey(role, username string) string {
+	if k := instanceKey(role, username); k != "" {
+		return role + "-" + k
+	}
+	return role
+}
+
+// commonTFVars are the non-secret TF_VAR values every run (and its
+// teardown) passes regardless of role.
 func (p *Provisioner) commonTFVars() map[string]string {
 	vars := map[string]string{}
 	if p.cfg.GHCRNamespace != "" {
@@ -445,6 +460,24 @@ func (p *Provisioner) RunAutoProvision(in RunAutoProvisionInput) {
 	if err := os.MkdirAll(filepath.Dir(statePath), 0o755); err != nil {
 		p.fail(ev, logName, applyOutputLines, err)
 		return
+	}
+	// run.json next to the state: who this VM is for and the non-secret
+	// TF_VAR values it was created with, so teardown (terraform destroy)
+	// can run against this state later with the very same values.
+	runVars := map[string]string{}
+	for k, v := range tfOverrides {
+		runVars[k] = v
+	}
+	if az != nil {
+		for k, v := range az.env {
+			runVars[k] = v
+		}
+	}
+	if err := writeRunInfo(filepath.Dir(statePath), RunInfo{
+		SubmissionID: in.SubmissionID, Role: in.Role, Username: in.Username,
+		StateKey: stateKey, TFVars: persistableTFVars(runVars),
+	}); err != nil {
+		log.Printf("[vm-auto-provision] %s: could not write %s: %v", in.Username, RunInfoFile, err)
 	}
 	tfOverrides["TF_PLUGIN_CACHE_DIR"] = p.pluginCacheDir
 	tfOverrides["TF_IN_AUTOMATION"] = "1"

@@ -51,3 +51,18 @@ func TestAzureConfig(t *testing.T) {
 		t.Errorf("AzShimPath = %q, configured = %v", cfg.AzShimPath, cfg.AzureServerConfigured())
 	}
 }
+
+func TestAutoTeardownConfig(t *testing.T) {
+	t.Setenv("AUTO_TEARDOWN", "")
+	t.Setenv("TEARDOWN_STATE_DIR", "")
+	cfg := Load()
+	if !cfg.AutoTeardown || cfg.TeardownStateDir != filepath.Join(cfg.ServiceRoot, "state", "teardown") {
+		t.Fatalf("defaults: %v %q", cfg.AutoTeardown, cfg.TeardownStateDir)
+	}
+	t.Setenv("AUTO_TEARDOWN", "false")
+	t.Setenv("TEARDOWN_STATE_DIR", "/var/td")
+	cfg = Load()
+	if cfg.AutoTeardown || cfg.TeardownStateDir != "/var/td" {
+		t.Fatalf("set: %v %q", cfg.AutoTeardown, cfg.TeardownStateDir)
+	}
+}

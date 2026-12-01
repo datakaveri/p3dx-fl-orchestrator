@@ -69,8 +69,8 @@ type submissionState struct {
 	tokens                map[string]struct{}
 	gatewayCA             *x509.CertPool // the session gateway's CA (the orchestrator's gateway CA)
 	gatewayCAPEM          string
-	contract              ContractPin    // set with the gateway CA; the contract startSession reads
-	ownerReady            chan struct{}  // closed once ownerIP is set
+	contract              ContractPin   // set with the gateway CA; the contract startSession reads
+	ownerReady            chan struct{} // closed once ownerIP is set
 	lastConnectedCount    int
 	started               bool
 	polling               bool
@@ -101,6 +101,11 @@ type Manager struct {
 	queryPastWait     time.Duration
 
 	roundPollInterval time.Duration // tests: 0 = defaultRoundPollInterval
+
+	// onSessionEnd, if set, runs (in its own goroutine) once a session is
+	// over: after output collection when it finished, right away when it
+	// failed. Wired to the VM teardown (AUTO_TEARDOWN).
+	onSessionEnd func(submissionID string)
 }
 
 func NewManager(store *vmsession.Store, token TokenFunc, restPort int) *Manager {
@@ -394,6 +399,7 @@ func (m *Manager) startSession(submissionID string, s *submissionState) {
 		m.emit(s, "FL session", "error", "Cannot start the FL session: "+err.Error())
 		m.finish(s)
 		log.Printf("[flauto] submission %s: FL session not started: %v", submissionID, err)
+		m.sessionEnded(submissionID)
 		return
 	}
 
@@ -427,6 +433,7 @@ func (m *Manager) startSession(submissionID string, s *submissionState) {
 		req, err := m.gatewayRequest(http.MethodPost, fmt.Sprintf("https://%s:%d/execute_command", ownerIP, m.restPort), payload)
 		if err != nil {
 			m.emit(s, "FL session", "error", err.Error())
+			m.sessionEnded(submissionID)
 			return
 		}
 		// Round progress while execute_command blocks; stopped before the
@@ -437,6 +444,7 @@ func (m *Manager) startSession(submissionID string, s *submissionState) {
 		stopRounds()
 		if err != nil {
 			m.emit(s, "FL session", "error", err.Error())
+			m.sessionEnded(submissionID)
 			return
 		}
 		defer resp.Body.Close()
@@ -450,6 +458,7 @@ func (m *Manager) startSession(submissionID string, s *submissionState) {
 				msg = fmt.Sprintf("flo_server returned status %d", resp.StatusCode)
 			}
 			m.emit(s, "FL session", "error", msg)
+			m.sessionEnded(submissionID)
 			return
 		}
 		msg := out.Message
@@ -459,10 +468,13 @@ func (m *Manager) startSession(submissionID string, s *submissionState) {
 		m.emit(s, "FL session", "done", msg)
 		// Pull the final model + metrics into gov_layer straight away; the
 		// output owner can re-trigger it (POST /p3dx/fl-output/{id}/collect).
+		// The VMs are torn down only after that, success or not: the output
+		// lives on the server VM.
 		go func() {
 			if err := m.collectOutput(submissionID); err != nil {
 				log.Printf("[flauto] submission %s: output collection: %v", submissionID, err)
 			}
+			m.sessionEnded(submissionID)
 		}()
 	}()
 

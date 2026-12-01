@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -60,5 +61,35 @@ func TestAzureAccess(t *testing.T) {
 	}
 	if _, err := c.AzureAccess(context.Background(), "boom", "p"); err == nil || errors.Is(err, ErrAzureAccessNotFound) || !strings.Contains(err.Error(), "403") {
 		t.Fatalf("403: got %v", err)
+	}
+}
+
+func TestTeardownNotify(t *testing.T) {
+	var gotPath, gotAuth, gotBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath, gotAuth = r.URL.Path, r.Header.Get("Authorization")
+		b := new(strings.Builder)
+		_, _ = io.Copy(b, r.Body)
+		gotBody = b.String()
+		if strings.Contains(gotBody, "boom") {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	c := New(srv.URL+"/api/v1", func() (string, error) { return "svc", nil })
+	err := c.TeardownNotify(context.Background(), TeardownNotice{SubmissionID: "sub-1", ProviderUsername: "bob", Kind: TeardownTokenNeeded, Message: "m"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotPath != "/p3dx/internal/fl/teardown-notify" || gotAuth != "Bearer svc" {
+		t.Fatalf("path %q auth %q", gotPath, gotAuth)
+	}
+	if gotBody != `{"submission_id":"sub-1","provider_username":"bob","kind":"token_needed","message":"m"}` {
+		t.Fatalf("body %s", gotBody)
+	}
+	if err := c.TeardownNotify(context.Background(), TeardownNotice{SubmissionID: "boom", Kind: TeardownSessionDone}); err == nil {
+		t.Fatal("want error on 500")
 	}
 }

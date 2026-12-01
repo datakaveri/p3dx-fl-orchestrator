@@ -30,6 +30,7 @@ import (
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/keycloak"
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/postapply"
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/provisioning"
+	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/teardown"
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/vmcred"
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/vmsession"
 )
@@ -45,6 +46,8 @@ type Server struct {
 	creds *vmcred.Store
 	gov   ContractSource
 	ca    *gatewayca.CA
+	// teardown deletes a session's VMs once it is over (and on request).
+	teardown *teardown.Manager
 }
 
 // ContractSource reads a submission's contract parties from gov_layer
@@ -91,7 +94,33 @@ func New(cfg *config.Config) *Server {
 	}
 	creds := vmcred.NewStore(cfg.VMCredentialClaimTTL)
 	prov := provisioning.New(cfg, store, flow, creds, postapply.New(cfg, tokens, ca, gov), gov)
-	return &Server{cfg: cfg, store: store, flow: flow, prov: prov, creds: creds, gov: gov, ca: ca}
+	td := NewTeardownManager(cfg, prov, gov, nil, store)
+	if cfg.AutoTeardown {
+		flow.SetSessionEndHook(func(submissionID string) {
+			if _, err := td.Start(submissionID); err != nil {
+				log.Printf("[fl-orchestrator] submission %s: VM teardown: %v", submissionID, err)
+			}
+		})
+	}
+	// Teardowns a restart interrupted carry on.
+	go td.Resume()
+	return &Server{cfg: cfg, store: store, flow: flow, prov: prov, creds: creds, gov: gov, ca: ca, teardown: td}
+}
+
+// NewTeardownManager builds the VM teardown the server and cmd/fl-teardown
+// share: terraform destroy through prov, records in TEARDOWN_STATE_DIR,
+// gov_layer notifications, never in dry-run mode. tokens: provider ARM
+// token overrides (fl-teardown -token), nil for the server.
+// panels: the provisioning run store whose panels show the "Cleanup" phase.
+func NewTeardownManager(cfg *config.Config, prov *provisioning.Provisioner, gov teardown.Gov, tokens map[string]string, panels teardown.Panels) *teardown.Manager {
+	dir := cfg.TeardownStateDir
+	if dir == "" {
+		dir = filepath.Join(cfg.ServiceRoot, "state", "teardown")
+	}
+	return teardown.New(teardown.Options{
+		StateDir: dir, DryRun: len(cfg.DryRunVMs) > 0,
+		Destroyer: prov, Gov: gov, Tokens: tokens, Panels: panels,
+	})
 }
 
 // LoadGatewayCA loads (or, on first start, creates) the orchestrator's
@@ -123,6 +152,8 @@ func (s *Server) registerRoutes(r chi.Router) {
 		r.Post("/vm-provisioning/token", s.postToken)
 		r.Get("/vm-provisioning/runs", s.getRuns)
 		r.Post("/fl-output/{submissionId}/collect", s.postCollectFLOutput)
+		r.Post("/vm-provisioning/teardown", s.postTeardown)
+		r.Get("/vm-provisioning/teardown", s.getTeardown)
 	})
 	// Token-authenticated (deploy.sh has no browser session / JWT) or
 	// unauthenticated by nature (SSE — EventSource can't set headers).
@@ -136,6 +167,7 @@ func (s *Server) registerRoutes(r chi.Router) {
 		r.Use(s.requireInternalKey)
 		r.Post("/internal/register-expected-providers", s.postRegisterExpectedProviders)
 		r.Post("/internal/vm-credentials", s.postVMCredential)
+		r.Post("/internal/fl/teardown-retry", s.postTeardownRetry)
 	})
 }
 

@@ -171,13 +171,14 @@ resource "azurerm_linux_virtual_machine" "this" {
 # (see templates/lookup-output-owner.sh) — an empty result just means the
 # client image gets built but not started, with a WARNING explaining why.
 data "external" "output_owner" {
-  count = var.role == "data-provider" ? 1 : 0
+  # Not read on teardown: destroy needs no output-owner IP.
+  count = var.role == "data-provider" && !var.destroying ? 1 : 0
 
   program = ["bash", "${path.module}/templates/lookup-output-owner.sh", var.gov_layer_url, var.gov_layer_token]
 }
 
 locals {
-  output_owner_ip = var.role == "data-provider" ? try(data.external.output_owner[0].result.ip_address, "") : ""
+  output_owner_ip = var.role == "data-provider" && !var.destroying ? try(data.external.output_owner[0].result.ip_address, "") : ""
 }
 
 # Installs Docker on the VM and builds+starts the right Flotilla image for

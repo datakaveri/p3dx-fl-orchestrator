@@ -371,3 +371,51 @@ func (c *Client) AzureAccess(ctx context.Context, submissionID, providerUsername
 	}
 	return a, nil
 }
+
+// Teardown notice kinds (POST /p3dx/internal/fl/teardown-notify).
+const (
+	TeardownTokenNeeded   = "token_needed"   // a provider must paste a fresh ARM token
+	TeardownDone          = "done"           // a provider's client VM is deleted
+	TeardownFailed        = "failed"         // a provider's client VM could not be deleted
+	TeardownSessionDone   = "session_done"   // every VM of the session is deleted (to the output owner)
+	TeardownSessionFailed = "session_failed" // the server VM could not be deleted (to the output owner)
+)
+
+// TeardownNotice tells gov_layer about a submission's VM teardown, so it can
+// notify the provider (ProviderUsername) or, for the session_* kinds
+// (ProviderUsername ""), the session's output owner.
+type TeardownNotice struct {
+	SubmissionID     string `json:"submission_id"`
+	ProviderUsername string `json:"provider_username"`
+	Kind             string `json:"kind"`
+	Message          string `json:"message"`
+}
+
+// TeardownNotify posts a TeardownNotice to gov_layer
+// ({root}/p3dx/internal/fl/teardown-notify, service token).
+func (c *Client) TeardownNotify(ctx context.Context, n TeardownNotice) error {
+	tok, err := c.token()
+	if err != nil {
+		return err
+	}
+	body, err := json.Marshal(n)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.rootURL+"/p3dx/internal/fl/teardown-notify", strings.NewReader(string(body)))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return fmt.Errorf("gov_layer teardown notify: %w", err)
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
+	if resp.StatusCode/100 != 2 {
+		return fmt.Errorf("gov_layer teardown notify returned %d", resp.StatusCode)
+	}
+	return nil
+}
