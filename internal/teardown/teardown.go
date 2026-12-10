@@ -1,9 +1,9 @@
 // Package teardown deletes an FL session's VMs once the session is over:
-// one `terraform destroy` per provisioning run's state (the server VM and
-// each provider's client VM), authenticated like the run's creation (see
-// provisioning.Provisioner.Destroy). Progress is kept per submission in a
-// JSON record (restart-safe), and gov_layer is told when a provider must
-// paste a fresh ARM token, and when parts or the whole session are deleted.
+// one destroy job per VM (the server VM and each provider's client VM), run
+// by p3dx-infra-manager, which authenticates it like the VM's creation.
+// Progress is kept per submission in a JSON record (restart-safe), and
+// gov_layer is told when a provider must paste a fresh ARM token, and when
+// parts or the whole session are deleted.
 package teardown
 
 import (
@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/govclient"
+	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/infraclient"
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/provisioning"
 )
 
@@ -39,19 +40,22 @@ const (
 	RecordRunning    = "running"
 	RecordDone       = "done"       // every part deleted
 	RecordIncomplete = "incomplete" // some part needs a token or failed
-	RecordSkipped    = "skipped"    // dry-run mode (DRY_RUN_VMS): nothing torn down
+	RecordSkipped    = "skipped"    // infra manager in dry-run mode: nothing torn down
 )
 
-// Part is one provisioning run's VM (one terraform state).
+// Part is one provisioning run's VM (one infra manager deployment).
 type Part struct {
-	Role      string   `json:"role"`
-	Username  string   `json:"username"`
-	StateKey  string   `json:"stateKey"`
-	StatePath string   `json:"statePath"`
-	Status    string   `json:"status"`
-	Message   string   `json:"message,omitempty"`
-	Summary   []string `json:"summary,omitempty"` // terraform's destroy summary lines
-	UpdatedAt string   `json:"updatedAt"`
+	Role     string `json:"role"`
+	Username string `json:"username"`
+	StateKey string `json:"stateKey"`
+	// StatePath is only read from records written before the infra manager.
+	StatePath     string   `json:"statePath,omitempty"`
+	VMName        string   `json:"vmName,omitempty"`
+	ResourceGroup string   `json:"resourceGroup,omitempty"`
+	Status        string   `json:"status"`
+	Message       string   `json:"message,omitempty"`
+	Summary       []string `json:"summary,omitempty"` // terraform's destroy summary lines
+	UpdatedAt     string   `json:"updatedAt"`
 }
 
 // Record is one submission's teardown, persisted as <dir>/<submission>.json.
@@ -73,10 +77,13 @@ var (
 	ErrNoPending = errors.New("NO_PENDING_TEARDOWN")
 )
 
-// Destroyer runs terraform destroy for one run (*provisioning.Provisioner).
-type Destroyer interface {
-	Destroy(ctx context.Context, in provisioning.DestroyInput) (*provisioning.DestroyResult, error)
-	StateRoot() string
+// Infra is the infra manager side (*infraclient.Client): which VMs exist
+// under a submission's name, and destroy jobs.
+type Infra interface {
+	Health(ctx context.Context) (*infraclient.Health, error)
+	ListDeployments(ctx context.Context, workload, name string) ([]infraclient.Deployment, error)
+	Destroy(ctx context.Context, workload, name, stateKey string, planOnly bool) (string, error)
+	Wait(ctx context.Context, jobID string, onEvent func(infraclient.Event)) (*infraclient.Job, error)
 }
 
 // Gov is the gov_layer side (*govclient.Client): the contract's providers
@@ -88,13 +95,9 @@ type Gov interface {
 
 // Options configure a Manager.
 type Options struct {
-	StateDir  string // where records live (TEARDOWN_STATE_DIR)
-	DryRun    bool   // DRY_RUN_VMS mode: never tear anything down
-	Destroyer Destroyer
-	Gov       Gov
-	// Tokens: provider username -> ARM token to use instead of the stored
-	// one (fl-teardown -token); gov_layer is not notified for them.
-	Tokens map[string]string
+	StateDir string // where records live (TEARDOWN_STATE_DIR)
+	Infra    Infra
+	Gov      Gov
 	// Panels, if set, gets "Cleanup" events on the submission's
 	// provisioning panels (*vmsession.Store); see panels.go.
 	Panels Panels
@@ -204,55 +207,46 @@ func (m *Manager) Get(submissionID string) (*Record, error) {
 	return m.snapshot(rec), nil
 }
 
-// discover merges the submission's run state dirs
-// (<StateRoot>/<VMName>/<stateKey>/terraform.tfstate) into rec.
-func (m *Manager) discover(ctx context.Context, rec *Record) {
-	dir := filepath.Join(m.o.Destroyer.StateRoot(), provisioning.VMName(rec.SubmissionID, "", ""))
-	entries, _ := os.ReadDir(dir)
+// discover merges the submission's deployments, as the infra manager lists
+// them, into rec. A part whose deployment is gone was deleted elsewhere.
+func (m *Manager) discover(ctx context.Context, rec *Record) error {
+	deps, err := m.o.Infra.ListDeployments(ctx, provisioning.Workload, provisioning.VMName(rec.SubmissionID, "", ""))
+	if err != nil {
+		return err
+	}
 	known := map[string]*Part{}
 	for _, p := range rec.Parts {
 		known[p.StateKey] = p
 	}
+	listed := map[string]bool{}
 	var parties *govclient.Parties
-	for _, e := range entries {
-		if !e.IsDir() {
-			continue
-		}
-		statePath := filepath.Join(dir, e.Name(), "terraform.tfstate")
-		if _, err := os.Stat(statePath); err != nil {
-			continue
-		}
-		p := known[e.Name()]
+	for _, d := range deps {
+		listed[d.StateKey] = true
+		p := known[d.StateKey]
 		if p == nil {
-			p = &Part{StateKey: e.Name(), StatePath: statePath, Status: StatusPending, UpdatedAt: now()}
+			p = &Part{StateKey: d.StateKey, Status: StatusPending, UpdatedAt: now()}
 			rec.Parts = append(rec.Parts, p)
-			known[e.Name()] = p
+			known[d.StateKey] = p
 		} else if p.Status == StatusDeleted {
-			// State came back (a new run for the same submission).
+			// The VM came back (a new run for the same submission).
 			p.Status, p.Message, p.Summary = StatusPending, "", nil
 		}
-		p.StatePath = statePath
-		if info, err := provisioning.ReadRunInfo(filepath.Dir(statePath)); err == nil && info.Role != "" {
-			p.Role, p.Username = info.Role, info.Username
+		p.Role, p.VMName, p.ResourceGroup = d.Role, d.VMName, d.ResourceGroup
+		if d.Owner != "" {
+			p.Username = d.Owner
+		}
+		if p.Role != "data-provider" || p.Username != "" {
 			continue
 		}
-		if e.Name() == "user" {
-			p.Role = "user"
-			continue
-		}
-		p.Role = "data-provider"
-		if p.Username != "" {
-			continue
-		}
-		// An old run without run.json: match the state dir's instance key
+		// An old run without run.json has no owner: match its instance key
 		// against the contract's providers.
-		key := strings.TrimPrefix(e.Name(), "data-provider-")
 		if parties == nil && m.o.Gov != nil {
 			c, cancel := context.WithTimeout(ctx, 15*time.Second)
 			parties, _ = m.o.Gov.ContractParties(c, rec.SubmissionID)
 			cancel()
 		}
 		if parties != nil {
+			key := strings.TrimPrefix(d.StateKey, "data-provider-")
 			for _, u := range parties.DataProviders {
 				if provisioning.InstanceKey("data-provider", u) == key {
 					p.Username = u
@@ -260,22 +254,14 @@ func (m *Manager) discover(ctx context.Context, rec *Record) {
 				}
 			}
 		}
-		// fl-teardown -token names a provider directly.
-		for u := range m.o.Tokens {
-			if p.Username == "" && provisioning.InstanceKey("data-provider", u) == key {
-				p.Username = u
-			}
-		}
 	}
-	// A part whose state is gone was torn down elsewhere (e.g. fl-teardown).
 	for _, p := range rec.Parts {
-		if p.Status != StatusDeleted && p.Status != StatusSkipped {
-			if _, err := os.Stat(p.StatePath); errors.Is(err, os.ErrNotExist) {
-				p.Status, p.Message, p.UpdatedAt = StatusDeleted, "terraform state already removed", now()
-			}
+		if !listed[p.StateKey] && p.Status != StatusDeleted && p.Status != StatusSkipped {
+			p.Status, p.Message, p.UpdatedAt = StatusDeleted, "terraform state already removed", now()
 		}
 	}
 	sort.SliceStable(rec.Parts, func(i, j int) bool { return rec.Parts[i].StateKey < rec.Parts[j].StateKey })
+	return nil
 }
 
 func retryable(status string) bool {
@@ -388,7 +374,9 @@ func (m *Manager) begin(ctx context.Context, submissionID string) (*Record, erro
 	} else if err != nil {
 		return nil, err
 	}
-	m.discover(ctx, rec)
+	if err := m.discover(ctx, rec); err != nil {
+		return nil, err
+	}
 	m.mu.Lock()
 	m.records[submissionID] = rec
 	m.mu.Unlock()
@@ -414,7 +402,9 @@ func (m *Manager) loop(ctx context.Context, submissionID string, rec *Record) {
 		if !again {
 			return
 		}
-		m.discover(ctx, rec)
+		if err := m.discover(ctx, rec); err != nil {
+			log.Printf("[teardown] %s: list VMs: %v", submissionID, err)
+		}
 	}
 }
 
@@ -422,14 +412,15 @@ func (m *Manager) loop(ctx context.Context, submissionID string, rec *Record) {
 // record's status and the session notification.
 func (m *Manager) once(ctx context.Context, rec *Record) {
 	sub := rec.SubmissionID
+	dryRun := m.dryRun(ctx)
 	m.mu.Lock()
-	if m.o.DryRun {
+	if dryRun {
 		for _, p := range rec.Parts {
 			if p.Status != StatusDeleted {
-				p.Status, p.Message, p.UpdatedAt = StatusSkipped, "dry-run mode (DRY_RUN_VMS): VMs are never torn down", now()
+				p.Status, p.Message, p.UpdatedAt = StatusSkipped, "dry-run mode: VMs are never torn down", now()
 			}
 		}
-		rec.Status, rec.Message = RecordSkipped, "dry-run mode (DRY_RUN_VMS): nothing torn down"
+		rec.Status, rec.Message = RecordSkipped, "dry-run mode: nothing torn down"
 		m.save(rec)
 		m.mu.Unlock()
 		m.progress(rec.Message)
@@ -501,6 +492,33 @@ func (m *Manager) once(ctx context.Context, rec *Record) {
 	}
 }
 
+// dryRun reports whether the infra manager is in dry-run mode, where VMs are
+// never torn down. An unreachable infra manager counts as not dry: the
+// destroys then fail visibly and are retried.
+func (m *Manager) dryRun(ctx context.Context) bool {
+	h, err := m.o.Infra.Health(ctx)
+	return err == nil && h.DryRun
+}
+
+// destroy runs one part's destroy (or, planOnly, `plan -destroy`) job and
+// returns terraform's summary lines. A deployment that is already gone is
+// no failure.
+func (m *Manager) destroy(ctx context.Context, sub string, p *Part, planOnly bool) ([]string, error) {
+	id, err := m.o.Infra.Destroy(ctx, provisioning.Workload, provisioning.VMName(sub, "", ""), p.StateKey, planOnly)
+	if errors.Is(err, infraclient.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	job, err := m.o.Infra.Wait(ctx, id, nil)
+	var summary []string
+	if job != nil {
+		summary = job.Summary
+	}
+	return summary, err
+}
+
 // part destroys one part's VM and records the outcome.
 func (m *Manager) part(ctx context.Context, rec *Record, p *Part) {
 	sub := rec.SubmissionID
@@ -513,13 +531,12 @@ func (m *Manager) part(ctx context.Context, rec *Record, p *Part) {
 		m.save(rec)
 		m.mu.Unlock()
 	}
-	vmName, group := provisioning.DescribeState(p.StatePath)
-	where := orDefault(vmName, "the VM")
-	if group != "" {
-		where += " in " + group
+	where := orDefault(p.VMName, "the VM")
+	if p.ResourceGroup != "" {
+		where += " in " + p.ResourceGroup
 	}
 	if p.Role == "data-provider" && p.Username == "" {
-		reason := "cannot tell which provider this VM (" + p.StateKey + ") belongs to; delete it with fl-teardown -token"
+		reason := "cannot tell which provider this VM (" + p.StateKey + ") belongs to; delete it by hand"
 		set(StatusFailed, reason, nil)
 		m.panelPart(sub, p, "error", reason)
 		return
@@ -527,30 +544,23 @@ func (m *Manager) part(ctx context.Context, rec *Record, p *Part) {
 	set(StatusDeleting, "", nil)
 	m.panelPart(sub, p, "running", "Deleting "+where+"…")
 
-	override := m.o.Tokens[p.Username]
-	res, err := m.o.Destroyer.Destroy(ctx, provisioning.DestroyInput{
-		SubmissionID: sub, Role: p.Role, Username: p.Username, StatePath: p.StatePath, Token: override,
-	})
-	var summary []string
-	if res != nil {
-		summary = res.Summary
-	}
-	notifyProvider := p.Role == "data-provider" && override == ""
+	summary, err := m.destroy(ctx, sub, p, false)
+	notifyProvider := p.Role == "data-provider"
 	switch {
 	case err == nil:
 		set(StatusDeleted, "", summary)
-		m.panelPart(sub, p, "ok", "Deleted "+orDefault(vmName, "the VM")+" and its disk, network and IP"+inGroup(group))
+		m.panelPart(sub, p, "ok", "Deleted "+orDefault(p.VMName, "the VM")+" and its disk, network and IP"+inGroup(p.ResourceGroup))
 		if notifyProvider {
 			m.notify(sub, p.Username, govclient.TeardownDone, "Your FL client VM for this session was deleted.")
 		}
-	case errors.Is(err, provisioning.ErrTokenNeeded) && p.Role == "data-provider":
-		msg := strings.TrimPrefix(err.Error(), provisioning.ErrTokenNeeded.Error()+": ")
+	case errors.Is(err, infraclient.ErrDryRun):
+		set(StatusSkipped, "dry-run mode: VMs are never torn down", summary)
+	case errors.Is(err, infraclient.ErrTokenNeeded) && p.Role == "data-provider":
+		msg := strings.TrimPrefix(err.Error(), infraclient.CodeTokenNeeded+": ")
 		set(StatusNeedsToken, msg, summary)
 		m.panelPart(sub, p, "running", "Waiting for "+p.Username+" to paste a fresh Azure token")
-		if notifyProvider {
-			m.notify(sub, p.Username, govclient.TeardownTokenNeeded,
-				"Paste a fresh Azure token so your FL client VM can be deleted ("+msg+").")
-		}
+		m.notify(sub, p.Username, govclient.TeardownTokenNeeded,
+			"Paste a fresh Azure token so your FL client VM can be deleted ("+msg+").")
 	default:
 		reason := shortReason(err)
 		set(StatusFailed, reason, summary)
@@ -608,7 +618,7 @@ func (m *Manager) notify(sub, provider, kind, msg string) {
 	}
 }
 
-// PlanPart is one part's `terraform plan -destroy` summary (fl-teardown -dry-run).
+// PlanPart is one part's `terraform plan -destroy` summary.
 type PlanPart struct {
 	Part    Part
 	Summary []string
@@ -619,27 +629,19 @@ type PlanPart struct {
 // and writing no record.
 func (m *Manager) Plan(ctx context.Context, submissionID string) ([]PlanPart, error) {
 	rec := &Record{SubmissionID: submissionID}
-	m.discover(ctx, rec)
+	if err := m.discover(ctx, rec); err != nil {
+		return nil, err
+	}
 	var out []PlanPart
 	for _, p := range rec.Parts {
 		pp := PlanPart{Part: *p}
-		if p.Status == StatusDeleted {
-			out = append(out, pp)
-			continue
+		switch {
+		case p.Status == StatusDeleted:
+		case p.Role == "data-provider" && p.Username == "":
+			pp.Err = errors.New("unknown provider for this VM")
+		default:
+			pp.Summary, pp.Err = m.destroy(ctx, submissionID, p, true)
 		}
-		if p.Role == "data-provider" && p.Username == "" {
-			pp.Err = errors.New("unknown provider for this state dir")
-			out = append(out, pp)
-			continue
-		}
-		res, err := m.o.Destroyer.Destroy(ctx, provisioning.DestroyInput{
-			SubmissionID: submissionID, Role: p.Role, Username: p.Username, StatePath: p.StatePath,
-			Token: m.o.Tokens[p.Username], PlanOnly: true,
-		})
-		if res != nil {
-			pp.Summary = res.Summary
-		}
-		pp.Err = err
 		out = append(out, pp)
 	}
 	return out, nil

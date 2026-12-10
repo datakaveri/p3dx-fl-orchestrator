@@ -5,7 +5,6 @@
 package config
 
 import (
-	"fmt"
 	"log"
 	"os"
 	"path/filepath"
@@ -29,40 +28,13 @@ type Config struct {
 	// "empty disables it" convention as gov_layer's VM_REGISTRY_TOKEN.
 	InternalServiceKey string
 
-	// GHCR pull creds, forwarded to terraform as TF_VAR_ghcr_namespace /
-	// TF_VAR_ghcr_token (see internal/provisioning) — lets provisioned VMs
-	// `docker login ghcr.io` instead of building from source.
-	GHCRNamespace string
-	GHCRPullToken string
-
-	// The platform's own Entra app (client credentials), used for the FL
-	// server VM ("user" role), which lands in our subscription. Passed to
-	// terraform as ARM_CLIENT_ID / ARM_CLIENT_SECRET / ARM_TENANT_ID /
-	// ARM_SUBSCRIPTION_ID. AzureServerResourceGroup (optional) names an
-	// existing resource group to deploy into; empty = terraform creates one.
-	AzureServerClientID       string // AZURE_SERVER_CLIENT_ID
-	AzureServerClientSecret   string // AZURE_SERVER_CLIENT_SECRET
-	AzureServerTenantID       string // AZURE_SERVER_TENANT_ID
-	AzureServerSubscriptionID string // AZURE_SERVER_SUBSCRIPTION_ID
-	AzureServerResourceGroup  string // AZURE_SERVER_RESOURCE_GROUP
-
-	// AzShimPath (AZ_SHIM_PATH, default <ServiceRoot>/bin/az-shim) is the
-	// cmd/az-shim binary: a fake `az` that hands terraform a data provider's
-	// stored ARM token when it creates their client VM.
-	AzShimPath string
-	// AzureVMName (AZURE_VM_NAME, default "FL-VM") is the Azure name of every
-	// VM the orchestrator creates, server and client: the resource-group
-	// policy from the Azure setup only allows that one name.
-	AzureVMName string
-
-	// TerraformDir is the participant-vm terraform root, local to this
-	// service now (moved in from the workspace-root terraform/ directory).
-	TerraformDir string
+	// The infra manager (p3dx-infra-manager) creates and deletes the VMs and
+	// holds every Azure credential; this service only calls it.
+	InfraManagerURL string // INFRA_MANAGER_URL (default http://localhost:3003)
+	InfraManagerKey string // INFRA_MANAGER_KEY — its INTERNAL_SERVICE_KEY, sent as X-Internal-Key
 
 	// ServiceRoot is this service's own directory (p3dx-fl-orchestrator/),
-	// used to resolve TerraformDir, the provisioning log dir, and the
-	// terraform plugin cache — all local to this service, not the outer
-	// workspace.
+	// which relative state paths are resolved against.
 	ServiceRoot string
 
 	// --- Flotilla join gateway ---
@@ -87,7 +59,7 @@ type Config struct {
 	VMFlotillaDir   string // VM_FLOTILLA_DIR (default flotilla, relative to the VM user's home)
 	GatewayUID      string // GATEWAY_UID — uid the gateway image runs as (default 10001)
 	GatewayRESTPort int    // GATEWAY_REST_PORT (default 12345)
-	SSHUser         string // VM_SSH_USER (default azureuser — participant-vm's admin_username)
+	SSHUser         string // VM_SSH_USER (default azureuser — fl-participant-vm's admin_username (p3dx-infra-manager))
 	SSHPort         string // VM_SSH_PORT (default 22)
 
 	// The orchestrator is the CA for Flotilla join gateways (gatewayca): its
@@ -111,17 +83,8 @@ type Config struct {
 	// gov_layer's /vm-registry/output-owner (restart fallback for the owner IP).
 	VMRegistryToken string
 
-	// DryRunVMs (DRY_RUN_VMS, "role=host,user:<username>=host,vm:<VM Name>=host,...")
-	// is a test-only mode: runs use these existing VMs instead of signing in
-	// to Azure and creating one. A "user:<username>" entry pins the caller's
-	// run to that host — every VM of one submission now shares the name
-	// p3dx-fl-<id>, so the caller is what tells two providers apart; then a
-	// legacy "vm:<VM Name>" entry (runs without a submission); otherwise the
-	// run's role picks the host. Empty = normal runs.
-	DryRunVMs map[string]string
-
 	// AutoTeardown (AUTO_TEARDOWN, default true): delete a session's VMs
-	// (terraform destroy per run) once it is over — after its output is
+	// (via the infra manager) once it is over — after its output is
 	// collected, or right away when it failed. Never in dry-run mode.
 	AutoTeardown bool
 	// TeardownStateDir (TEARDOWN_STATE_DIR, default <ServiceRoot>/state/teardown)
@@ -143,11 +106,6 @@ func LoadEnv() {
 func Load() *Config {
 	root := serviceRoot()
 
-	dryRunVMs, err := ParseDryRunVMs(os.Getenv("DRY_RUN_VMS"))
-	if err != nil {
-		log.Fatalf("[config] DRY_RUN_VMS: %v", err)
-	}
-
 	return &Config{
 		Port:    getEnv("PORT", "3002"),
 		CORSRaw: os.Getenv("CORS_ORIGINS"),
@@ -157,19 +115,9 @@ func Load() *Config {
 
 		InternalServiceKey: os.Getenv("INTERNAL_SERVICE_KEY"),
 
-		GHCRNamespace: os.Getenv("GHCR_NAMESPACE"),
-		GHCRPullToken: os.Getenv("GHCR_PULL_TOKEN"),
-
-		AzureServerClientID:       strings.TrimSpace(os.Getenv("AZURE_SERVER_CLIENT_ID")),
-		AzureServerClientSecret:   strings.TrimSpace(os.Getenv("AZURE_SERVER_CLIENT_SECRET")),
-		AzureServerTenantID:       strings.TrimSpace(os.Getenv("AZURE_SERVER_TENANT_ID")),
-		AzureServerSubscriptionID: strings.TrimSpace(os.Getenv("AZURE_SERVER_SUBSCRIPTION_ID")),
-		AzureServerResourceGroup:  strings.TrimSpace(os.Getenv("AZURE_SERVER_RESOURCE_GROUP")),
-		AzShimPath:                resolvePath(root, getEnv("AZ_SHIM_PATH", filepath.Join("bin", "az-shim"))),
-		AzureVMName:               strings.TrimSpace(getEnv("AZURE_VM_NAME", "FL-VM")),
-
-		TerraformDir: getEnv("TERRAFORM_DIR", filepath.Join(root, "terraform", "participant-vm")),
-		ServiceRoot:  root,
+		InfraManagerURL: strings.TrimRight(getEnv("INFRA_MANAGER_URL", "http://localhost:3003"), "/"),
+		InfraManagerKey: os.Getenv("INFRA_MANAGER_KEY"),
+		ServiceRoot:     root,
 
 		KeycloakClientID:     getEnv("KEYCLOAK_CLIENT_ID", "p3dx-fl-orchestrator"),
 		KeycloakClientSecret: os.Getenv("KEYCLOAK_CLIENT_SECRET"),
@@ -195,8 +143,6 @@ func Load() *Config {
 		VMRegistryToken:  os.Getenv("VM_REGISTRY_TOKEN"),
 		RunRetention:     getEnvDuration("VM_RUN_RETENTION", 30*24*time.Hour),
 
-		DryRunVMs: dryRunVMs,
-
 		AutoTeardown:     getEnvBool("AUTO_TEARDOWN", true),
 		TeardownStateDir: resolvePath(root, getEnv("TEARDOWN_STATE_DIR", filepath.Join("state", "teardown"))),
 
@@ -206,51 +152,12 @@ func Load() *Config {
 	}
 }
 
-// ParseDryRunVMs parses DRY_RUN_VMS ("user=<host>,data-provider=<host>",
-// plus optional "user:<username>=<host>" and "vm:<VM Name>=<host>" entries)
-// into a key -> host map, keyed by role, "user:<username>" or
-// "vm:<VM Name>". Empty input means dry-run is off.
-func ParseDryRunVMs(raw string) (map[string]string, error) {
-	out := map[string]string{}
-	if strings.TrimSpace(raw) == "" {
-		return out, nil
-	}
-	for _, entry := range strings.Split(raw, ",") {
-		role, host, ok := strings.Cut(entry, "=")
-		role, host = strings.TrimSpace(role), strings.TrimSpace(host)
-		if !ok || role == "" || host == "" {
-			return nil, fmt.Errorf("malformed entry %q (want role=host)", strings.TrimSpace(entry))
-		}
-		if name, isVM := strings.CutPrefix(role, "vm:"); isVM {
-			if strings.TrimSpace(name) == "" {
-				return nil, fmt.Errorf("malformed entry %q (want vm:<VM Name>=host)", strings.TrimSpace(entry))
-			}
-		} else if name, isUser := strings.CutPrefix(role, "user:"); isUser {
-			if strings.TrimSpace(name) == "" {
-				return nil, fmt.Errorf("malformed entry %q (want user:<username>=host)", strings.TrimSpace(entry))
-			}
-		} else if role != "user" && role != "data-provider" {
-			return nil, fmt.Errorf("unknown role %q (want user, data-provider, user:<username> or vm:<VM Name>)", role)
-		}
-		out[role] = host
-	}
-	return out, nil
-}
-
 // resolvePath makes a relative path relative to the service root.
 func resolvePath(root, p string) string {
 	if filepath.IsAbs(p) {
 		return p
 	}
 	return filepath.Join(root, p)
-}
-
-// AzureServerConfigured reports whether the platform's Entra app for the
-// server VM is configured. AZURE_SERVER_SUBSCRIPTION_ID is optional: when
-// blank, the one subscription the app can see is used.
-func (c *Config) AzureServerConfigured() bool {
-	return c.AzureServerClientID != "" && c.AzureServerClientSecret != "" &&
-		c.AzureServerTenantID != ""
 }
 
 func getEnv(key, fallback string) string {

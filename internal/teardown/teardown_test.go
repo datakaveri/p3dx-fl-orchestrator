@@ -2,10 +2,8 @@ package teardown
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -14,44 +12,89 @@ import (
 	"time"
 
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/govclient"
+	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/infraclient"
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/provisioning"
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/vmsession"
 )
 
 const sub = "gov-5f5caae9-57aa"
 
-// fakeDestroyer removes the state dir on success, like the real one.
-type fakeDestroyer struct {
-	root string
-	mu   sync.Mutex
-	errs map[string]error // username ("" = server) -> error
-	got  []provisioning.DestroyInput
+// fakeInfra is an in-memory infra manager: it lists deployments and drops
+// one when its destroy job succeeds, like the real one.
+type fakeInfra struct {
+	mu     sync.Mutex
+	deps   []infraclient.Deployment
+	errs   map[string]error // owner ("" = server) -> job error
+	dryRun bool
+	listed error
+	jobs   map[string]error
+	got    []destroyCall
 }
 
-func (f *fakeDestroyer) StateRoot() string { return f.root }
+type destroyCall struct {
+	name, stateKey string
+	planOnly       bool
+}
 
-func (f *fakeDestroyer) Destroy(_ context.Context, in provisioning.DestroyInput) (*provisioning.DestroyResult, error) {
+func (f *fakeInfra) Health(context.Context) (*infraclient.Health, error) {
+	return &infraclient.Health{OK: true, DryRun: f.dryRun}, nil
+}
+
+func (f *fakeInfra) ListDeployments(_ context.Context, workload, name string) ([]infraclient.Deployment, error) {
 	f.mu.Lock()
-	f.got = append(f.got, in)
-	err := f.errs[in.Username]
-	f.mu.Unlock()
-	if err != nil {
-		return &provisioning.DestroyResult{}, err
+	defer f.mu.Unlock()
+	if workload != "fl" || name != provisioning.VMName(sub, "", "") {
+		return nil, nil
 	}
-	if !in.PlanOnly {
-		_ = os.RemoveAll(filepath.Dir(in.StatePath))
-		_ = os.Remove(filepath.Dir(filepath.Dir(in.StatePath)))
-	}
-	return &provisioning.DestroyResult{Summary: []string{"Destroy complete! Resources: 7 destroyed."}}, nil
+	return append([]infraclient.Deployment(nil), f.deps...), f.listed
 }
 
-func (f *fakeDestroyer) setErr(user string, err error) {
+func (f *fakeInfra) Destroy(_ context.Context, _, name, stateKey string, planOnly bool) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.got = append(f.got, destroyCall{name, stateKey, planOnly})
+	var owner string
+	for i, d := range f.deps {
+		if d.StateKey != stateKey {
+			continue
+		}
+		owner = d.Owner
+		if f.errs[owner] == nil && !planOnly {
+			f.deps = append(f.deps[:i], f.deps[i+1:]...)
+		}
+		break
+	}
+	if f.jobs == nil {
+		f.jobs = map[string]error{}
+	}
+	f.jobs[stateKey] = f.errs[owner]
+	return stateKey, nil
+}
+
+func (f *fakeInfra) Wait(_ context.Context, id string, _ func(infraclient.Event)) (*infraclient.Job, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	job := &infraclient.Job{State: infraclient.JobSucceeded, Summary: []string{"Destroy complete! Resources: 7 destroyed."}}
+	if err := f.jobs[id]; err != nil {
+		job.State, job.Summary = infraclient.JobFailed, nil
+		return job, err
+	}
+	return job, nil
+}
+
+func (f *fakeInfra) setErr(user string, err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.errs == nil {
 		f.errs = map[string]error{}
 	}
 	f.errs[user] = err
+}
+
+// tokenNeeded is the job error the infra manager reports for an unusable
+// provider token.
+func tokenNeeded(detail string) error {
+	return &infraclient.Error{Code: "AZURE_TOKEN_NEEDED", Message: "AZURE_TOKEN_NEEDED: " + detail}
 }
 
 type fakeGov struct {
@@ -87,41 +130,30 @@ func (g *fakeGov) kinds() []string {
 
 type fixture struct {
 	m     *Manager
-	d     *fakeDestroyer
+	d     *fakeInfra
 	gov   *fakeGov
 	store *vmsession.Store
-	dir   string // the submission's state dir
 	state string // record dir
 }
 
-// addRun writes a run's state dir; withInfo adds its run.json.
-func (f *fixture) addRun(t *testing.T, role, user string, withInfo bool) {
-	t.Helper()
-	dir := filepath.Join(f.dir, provisioning.StateKey(role, user))
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatal(err)
+// addRun adds a deployment; withOwner = the infra manager knows its owner
+// (it has a run.json), otherwise the owner is "" like an old run's.
+func (f *fixture) addRun(role, user string, withOwner bool) {
+	d := infraclient.Deployment{StateKey: provisioning.StateKey(role, user), Role: role,
+		VMName: "token-vm", ResourceGroup: "rg-" + role}
+	if withOwner {
+		d.Owner = user
 	}
-	state := `{"version":4,"resources":[{"mode":"managed","type":"azurerm_linux_virtual_machine","name":"this","instances":[{"attributes":{"name":"token-vm","resource_group_name":"rg-` + role + `"}}]}]}`
-	if err := os.WriteFile(filepath.Join(dir, "terraform.tfstate"), []byte(state), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if withInfo {
-		b, _ := json.Marshal(provisioning.RunInfo{SubmissionID: sub, Role: role, Username: user})
-		if err := os.WriteFile(filepath.Join(dir, provisioning.RunInfoFile), b, 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
+	f.d.deps = append(f.d.deps, d)
 }
 
 func newFixture(t *testing.T, dryRun bool) *fixture {
-	root := t.TempDir()
-	d := &fakeDestroyer{root: root}
+	d := &fakeInfra{dryRun: dryRun}
 	gov := &fakeGov{}
 	store := vmsession.NewStore()
 	stateDir := filepath.Join(t.TempDir(), "teardown")
-	m := New(Options{StateDir: stateDir, DryRun: dryRun, Destroyer: d, Gov: gov, Panels: store})
-	return &fixture{m: m, d: d, gov: gov, store: store, state: stateDir,
-		dir: filepath.Join(root, provisioning.VMName(sub, "", ""))}
+	m := New(Options{StateDir: stateDir, Infra: d, Gov: gov, Panels: store})
+	return &fixture{m: m, d: d, gov: gov, store: store, state: stateDir}
 }
 
 func partBy(rec *Record, user string) *Part {
@@ -138,9 +170,9 @@ func partBy(rec *Record, user string) *Part {
 
 func TestRunDeletesEveryPartAndNotifies(t *testing.T) {
 	f := newFixture(t, false)
-	f.addRun(t, "user", "owner", true)
-	f.addRun(t, "data-provider", "prov-a", true)
-	f.addRun(t, "data-provider", "prov-b", true)
+	f.addRun("user", "owner", true)
+	f.addRun("data-provider", "prov-a", true)
+	f.addRun("data-provider", "prov-b", true)
 
 	rec, err := f.m.Run(context.Background(), sub)
 	if err != nil {
@@ -154,15 +186,15 @@ func TestRunDeletesEveryPartAndNotifies(t *testing.T) {
 			t.Errorf("part %s = %s", p.StateKey, p.Status)
 		}
 	}
-	if _, err := os.Stat(f.dir); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("submission state dir still there: %v", err)
+	if len(f.d.deps) != 0 {
+		t.Errorf("deployments left: %+v", f.d.deps)
 	}
 	want := []string{"done:prov-a", "done:prov-b", "session_done:"}
 	if got := f.gov.kinds(); fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Errorf("notices = %v, want %v", got, want)
 	}
 	// Persisted: a fresh manager (a restart) reads the same record.
-	m2 := New(Options{StateDir: f.state, Destroyer: f.d})
+	m2 := New(Options{StateDir: f.state, Infra: f.d})
 	got, err := m2.Get(sub)
 	if err != nil || got.Status != RecordDone || !got.SessionNotified {
 		t.Fatalf("reloaded = %+v, %v", got, err)
@@ -176,9 +208,9 @@ func TestRunDeletesEveryPartAndNotifies(t *testing.T) {
 
 func TestNeedsTokenThenRetry(t *testing.T) {
 	f := newFixture(t, false)
-	f.addRun(t, "user", "owner", true)
-	f.addRun(t, "data-provider", "prov-b", true)
-	f.d.setErr("prov-b", fmt.Errorf("%w: your stored Azure token expired at 10:00 UTC", provisioning.ErrTokenNeeded))
+	f.addRun("user", "owner", true)
+	f.addRun("data-provider", "prov-b", true)
+	f.d.setErr("prov-b", tokenNeeded("your stored Azure token expired at 10:00 UTC"))
 
 	rec, _ := f.m.Run(context.Background(), sub)
 	if rec.Status != RecordIncomplete {
@@ -228,9 +260,9 @@ func TestNeedsTokenThenRetry(t *testing.T) {
 
 func TestServerFailureNotifiesSessionFailed(t *testing.T) {
 	f := newFixture(t, false)
-	f.addRun(t, "user", "owner", true)
-	f.addRun(t, "data-provider", "prov-a", true)
-	f.d.setErr("owner", errors.New("terraform destroy failed: exit status 1: Error: deleting Virtual Machine: boom\nmore"))
+	f.addRun("user", "owner", true)
+	f.addRun("data-provider", "prov-a", true)
+	f.d.setErr("owner", &infraclient.Error{Code: "TERRAFORM_FAILED", Message: "terraform destroy failed: exit status 1: Error: deleting Virtual Machine: boom\nmore"})
 	rec, _ := f.m.Run(context.Background(), sub)
 	p := partBy(rec, "")
 	if p.Status != StatusFailed || p.Message != "Error: deleting Virtual Machine: boom" {
@@ -243,7 +275,7 @@ func TestServerFailureNotifiesSessionFailed(t *testing.T) {
 
 func TestDryRunModeSkips(t *testing.T) {
 	f := newFixture(t, true)
-	f.addRun(t, "user", "owner", true)
+	f.addRun("user", "owner", true)
 	rec, err := f.m.Run(context.Background(), sub)
 	if err != nil {
 		t.Fatal(err)
@@ -251,20 +283,17 @@ func TestDryRunModeSkips(t *testing.T) {
 	if rec.Status != RecordSkipped || rec.Parts[0].Status != StatusSkipped {
 		t.Fatalf("record = %+v", rec)
 	}
-	if len(f.d.got) != 0 {
-		t.Fatalf("destroyer called in dry-run mode: %+v", f.d.got)
-	}
-	if _, err := os.Stat(filepath.Join(f.dir, "user", "terraform.tfstate")); err != nil {
-		t.Fatalf("state removed: %v", err)
+	if len(f.d.got) != 0 || len(f.d.deps) != 1 {
+		t.Fatalf("infra manager asked to destroy in dry-run mode: %+v", f.d.got)
 	}
 }
 
 func TestDiscoveryWithoutRunInfoUsesContract(t *testing.T) {
 	f := newFixture(t, false)
 	f.gov.parties = &govclient.Parties{UserName: "owner", DataProviders: []string{"Prov A", "prov-b"}}
-	f.addRun(t, "user", "owner", false)
-	f.addRun(t, "data-provider", "Prov A", false) // state dir data-provider-prov-a
-	f.addRun(t, "data-provider", "stranger", false)
+	f.addRun("user", "owner", false)
+	f.addRun("data-provider", "Prov A", false) // state key data-provider-prov-a
+	f.addRun("data-provider", "stranger", false)
 	rec, _ := f.m.Run(context.Background(), sub)
 	if p := partBy(rec, "Prov A"); p == nil || p.Status != StatusDeleted || p.StateKey != "data-provider-prov-a" {
 		t.Fatalf("prov a part = %+v", rec.Parts)
@@ -283,19 +312,44 @@ func TestDiscoveryWithoutRunInfoUsesContract(t *testing.T) {
 	}
 }
 
-func TestTokenOverrideSkipsProviderNotify(t *testing.T) {
+func TestDryRunJobErrorSkipsPart(t *testing.T) {
 	f := newFixture(t, false)
-	f.m.o.Tokens = map[string]string{"prov-a": "arm-token"}
-	f.addRun(t, "data-provider", "prov-a", false) // matched by the -token username
+	f.addRun("user", "owner", true)
+	f.d.setErr("owner", &infraclient.Error{Code: "DRY_RUN", Message: "DRY_RUN: never torn down"})
 	rec, _ := f.m.Run(context.Background(), sub)
-	if rec.Status != RecordDone {
+	if p := partBy(rec, ""); p.Status != StatusSkipped {
+		t.Fatalf("server part = %+v", p)
+	}
+	if got := f.gov.kinds(); len(got) != 0 {
+		t.Fatalf("notices = %v", got)
+	}
+}
+
+func TestListFailureIsAnErrorNotAnEmptyTeardown(t *testing.T) {
+	f := newFixture(t, false)
+	f.addRun("user", "owner", true)
+	f.d.listed = errors.New("infra manager down")
+	if _, err := f.m.Run(context.Background(), sub); err == nil {
+		t.Fatal("want the list error")
+	}
+	if _, err := f.m.Get(sub); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("a failed listing must not write a record: %v", err)
+	}
+}
+
+func TestVanishedDeploymentCountsAsDeleted(t *testing.T) {
+	f := newFixture(t, false)
+	f.addRun("user", "owner", true)
+	f.addRun("data-provider", "prov-a", true)
+	f.d.setErr("prov-a", tokenNeeded("expired"))
+	f.m.Run(context.Background(), sub)
+	// prov-a's VM is deleted by hand; the retry finds nothing left.
+	f.d.mu.Lock()
+	f.d.deps = nil
+	f.d.mu.Unlock()
+	rec, _ := f.m.Run(context.Background(), sub)
+	if rec.Status != RecordDone || partBy(rec, "prov-a").Message != "terraform state already removed" {
 		t.Fatalf("record = %+v", rec)
-	}
-	if f.d.got[0].Token != "arm-token" || f.d.got[0].Username != "prov-a" {
-		t.Fatalf("destroy input = %+v", f.d.got[0])
-	}
-	if got := fmt.Sprint(f.gov.kinds()); got != "[session_done:]" {
-		t.Fatalf("notices = %s", got)
 	}
 }
 
@@ -310,10 +364,10 @@ func steps(store *vmsession.Store, token string) []string {
 
 func TestPanelEvents(t *testing.T) {
 	f := newFixture(t, false)
-	f.addRun(t, "user", "owner", true)
-	f.addRun(t, "data-provider", "prov-a", true)
-	f.addRun(t, "data-provider", "prov-b", true)
-	f.d.setErr("prov-b", fmt.Errorf("%w: expired", provisioning.ErrTokenNeeded))
+	f.addRun("user", "owner", true)
+	f.addRun("data-provider", "prov-a", true)
+	f.addRun("data-provider", "prov-b", true)
+	f.d.setErr("prov-b", tokenNeeded("expired"))
 	srv := f.store.CreateRun(vmsession.RunInfo{Username: "operator", Role: "user", SubmissionID: sub})
 	provA := f.store.CreateRun(vmsession.RunInfo{Username: "prov-a", Role: "data-provider", SubmissionID: sub})
 	provB := f.store.CreateRun(vmsession.RunInfo{Username: "prov-b", Role: "data-provider", SubmissionID: sub})
@@ -365,7 +419,7 @@ func TestPanelEvents(t *testing.T) {
 
 func TestNoPanelsWithoutRuns(t *testing.T) {
 	f := newFixture(t, false)
-	f.addRun(t, "user", "owner", true)
+	f.addRun("user", "owner", true)
 	rec, err := f.m.Run(context.Background(), sub) // the store has no runs for it
 	if err != nil || rec.Status != RecordDone {
 		t.Fatalf("%+v %v", rec, err)
@@ -374,13 +428,13 @@ func TestNoPanelsWithoutRuns(t *testing.T) {
 
 func TestPlanDeletesNothing(t *testing.T) {
 	f := newFixture(t, false)
-	f.addRun(t, "user", "owner", true)
+	f.addRun("user", "owner", true)
 	parts, err := f.m.Plan(context.Background(), sub)
-	if err != nil || len(parts) != 1 || !f.d.got[0].PlanOnly {
+	if err != nil || len(parts) != 1 || !f.d.got[0].planOnly || len(parts[0].Summary) != 1 {
 		t.Fatalf("%+v %v %+v", parts, err, f.d.got)
 	}
-	if _, err := os.Stat(filepath.Join(f.dir, "user", "terraform.tfstate")); err != nil {
-		t.Fatal("plan removed state")
+	if len(f.d.deps) != 1 {
+		t.Fatal("plan removed the VM")
 	}
 	if _, err := f.m.Get(sub); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("plan wrote a record: %v", err)

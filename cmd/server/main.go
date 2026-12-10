@@ -1,8 +1,8 @@
-// Command server is the fl-orchestrator entry point. It owns Azure/Terraform
-// VM provisioning (`terraform apply`, no interactive Azure sign-in, against the
-// terraform/ directory bundled alongside this service) and the post-flow
-// that auto-starts FL training once every expected provider has connected —
-// pulled out of p3dx-aaa into its own process/port (3002 by default).
+// Command server is the fl-orchestrator entry point. It drives VM
+// provisioning through p3dx-infra-manager (which owns terraform and every
+// Azure credential) and the post-flow that auto-starts FL training once
+// every expected provider has connected — pulled out of p3dx-aaa into its
+// own process/port (3002 by default).
 package main
 
 import (
@@ -28,8 +28,8 @@ func main() {
 		log.Fatal("[fl-orchestrator] KEYCLOAK_CLIENT_SECRET must be set: the orchestrator's service account secures session gateways")
 	}
 
-	if len(cfg.DryRunVMs) > 0 {
-		log.Printf("[fl-orchestrator] DRY RUN: no Azure sign-in or VM creation; using existing VMs %v", cfg.DryRunVMs)
+	if cfg.InfraManagerKey == "" {
+		log.Fatal("[fl-orchestrator] INFRA_MANAGER_KEY must be set: it authenticates this service to p3dx-infra-manager")
 	}
 
 	api := httpapi.New(cfg)
@@ -40,7 +40,7 @@ func main() {
 	}
 
 	go func() {
-		log.Printf("[fl-orchestrator] running on port %s (terraform dir: %s)", cfg.Port, cfg.TerraformDir)
+		log.Printf("[fl-orchestrator] running on port %s (infra manager: %s)", cfg.Port, cfg.InfraManagerURL)
 		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("[ERROR] server failed: %v", err)
 		}

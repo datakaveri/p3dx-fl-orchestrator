@@ -1,7 +1,7 @@
 // Package vmsession is the relay for VM-provisioning progress, ported from
 // p3dx-aaa/src/services/vmProvisioning.service.js. Backs both the
 // auto-provision SSE stream and the legacy deploy.sh-driven flow (a
-// participant's own local `terraform/participant-vm/deploy.sh` run, reporting
+// participant's own local run of p3dx-infra-manager's terraform/fl-participant-vm/deploy.sh, reporting
 // status back over POST /events with a token instead of a JWT).
 //
 // A Store made with NewPersistentStore also keeps every run on disk (one JSON

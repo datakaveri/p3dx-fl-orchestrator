@@ -2,10 +2,7 @@ package httpapi
 
 import (
 	"context"
-	"fmt"
 	"net/http"
-	"os"
-	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -13,26 +10,54 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/govclient"
-	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/provisioning"
+	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/infraclient"
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/teardown"
 )
 
-type tdDestroyer struct {
-	root string
+// tdInfra is a fake infra manager with the session's two VMs; bob's VM
+// needs a fresh token until fail["bob"] is cleared.
+type tdInfra struct {
 	mu   sync.Mutex
-	fail map[string]bool // username -> needs a token
+	deps []infraclient.Deployment
+	fail map[string]bool // owner -> needs a token
+	jobs map[string]error
 }
 
-func (d *tdDestroyer) StateRoot() string { return d.root }
+func (d *tdInfra) Health(context.Context) (*infraclient.Health, error) {
+	return &infraclient.Health{OK: true}, nil
+}
 
-func (d *tdDestroyer) Destroy(_ context.Context, in provisioning.DestroyInput) (*provisioning.DestroyResult, error) {
+func (d *tdInfra) ListDeployments(context.Context, string, string) ([]infraclient.Deployment, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.fail[in.Username] {
-		return nil, fmt.Errorf("%w: expired", provisioning.ErrTokenNeeded)
+	return append([]infraclient.Deployment(nil), d.deps...), nil
+}
+
+func (d *tdInfra) Destroy(_ context.Context, _, _, stateKey string, _ bool) (string, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for i, dep := range d.deps {
+		if dep.StateKey != stateKey {
+			continue
+		}
+		if d.fail[dep.Owner] {
+			d.jobs = map[string]error{stateKey: &infraclient.Error{Code: "AZURE_TOKEN_NEEDED", Message: "AZURE_TOKEN_NEEDED: expired"}}
+		} else {
+			d.jobs = map[string]error{}
+			d.deps = append(d.deps[:i], d.deps[i+1:]...)
+		}
+		break
 	}
-	_ = os.RemoveAll(filepath.Dir(in.StatePath))
-	return &provisioning.DestroyResult{}, nil
+	return stateKey, nil
+}
+
+func (d *tdInfra) Wait(_ context.Context, id string, _ func(infraclient.Event)) (*infraclient.Job, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if err := d.jobs[id]; err != nil {
+		return &infraclient.Job{State: infraclient.JobFailed}, err
+	}
+	return &infraclient.Job{State: infraclient.JobSucceeded}, nil
 }
 
 type tdGov struct{}
@@ -42,14 +67,12 @@ func (tdGov) ContractParties(context.Context, string) (*govclient.Parties, error
 }
 func (tdGov) TeardownNotify(context.Context, govclient.TeardownNotice) error { return nil }
 
-func withTeardown(t *testing.T, s *Server) *tdDestroyer {
-	d := &tdDestroyer{root: t.TempDir(), fail: map[string]bool{"bob": true}}
-	for _, key := range []string{"user", "data-provider-bob"} {
-		dir := filepath.Join(d.root, provisioning.VMName("sub-1", "", ""), key)
-		_ = os.MkdirAll(dir, 0o755)
-		_ = os.WriteFile(filepath.Join(dir, "terraform.tfstate"), []byte(`{"version":4,"resources":[]}`), 0o644)
-	}
-	s.teardown = teardown.New(teardown.Options{StateDir: t.TempDir(), Destroyer: d, Gov: tdGov{}, Panels: s.store})
+func withTeardown(t *testing.T, s *Server) *tdInfra {
+	d := &tdInfra{fail: map[string]bool{"bob": true}, deps: []infraclient.Deployment{
+		{StateKey: "user", Role: "user", Owner: "alice"},
+		{StateKey: "data-provider-bob", Role: "data-provider", Owner: "bob"},
+	}}
+	s.teardown = teardown.New(teardown.Options{StateDir: t.TempDir(), Infra: d, Gov: tdGov{}, Panels: s.store})
 	return d
 }
 

@@ -81,7 +81,7 @@ func newTestServer(t *testing.T, key string) *Server {
 		KeycloakBaseURL: kc.URL, KeycloakRealm: realm,
 		InternalServiceKey: key, FlotillaVMClientID: "flotilla-vm",
 		KeycloakClientID: "p3dx-fl-orchestrator", GatewayRESTPort: 12345,
-		ServiceRoot: t.TempDir(), TerraformDir: t.TempDir(), FLOutputStateDir: t.TempDir(),
+		ServiceRoot: t.TempDir(), FLOutputStateDir: t.TempDir(),
 		GatewayCAKeyPath: filepath.Join(caDir, "ca.key"), GatewayCACertPath: filepath.Join(caDir, "ca.pem"),
 		GatewayCertRecordsDir: filepath.Join(caDir, "certs"),
 		VMCredentialClaimTTL:  time.Hour, OwnerWaitTimeout: time.Second, GatewayReadyTimeout: time.Second,

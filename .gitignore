@@ -9,3 +9,5 @@ terraform.tfvars
 crash.log
 .env.bak*
 /bin/
+logs/
+.terraform-plugin-cache/

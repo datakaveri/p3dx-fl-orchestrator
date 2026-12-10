@@ -1,6 +1,5 @@
 // Package httpapi is the fl-orchestrator REST API: VM auto-provisioning
-// (terraform apply with the platform's Azure app or a provider's stored
-// Azure token), the SSE progress stream, and
+// (driven through p3dx-infra-manager), the SSE progress stream, and
 // the internal register-expected-providers hook p3dx-aaa's
 // /gov/start-fl-session calls into. Mounted under /p3dx, matching the paths
 // these endpoints had when they lived inside p3dx-aaa, so only the host in
@@ -27,6 +26,7 @@ import (
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/flauto"
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/gatewayca"
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/govclient"
+	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/infraclient"
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/keycloak"
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/postapply"
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/provisioning"
@@ -83,8 +83,7 @@ func New(cfg *config.Config) *Server {
 	// Sessions run with their contract's fl_config; an unreadable contract or
 	// a missing/out-of-range fl_config blocks the session.
 	gov := govclient.New(cfg.GovLayerURL, tokens.Token)
-	// gov_layer's /p3dx/internal routes (e.g. FL providers' Azure access)
-	// live at its server root, AAA_URL.
+	// gov_layer's /p3dx/internal routes live at its server root, AAA_URL.
 	gov.SetRootURL(cfg.AAAURL)
 	flow.SetFLConfigSource(gov)
 	// Runs reloaded from disk keep receiving their submission's FL events
@@ -93,8 +92,9 @@ func New(cfg *config.Config) *Server {
 		flow.RegisterProviderToken(submissionID, token)
 	}
 	creds := vmcred.NewStore(cfg.VMCredentialClaimTTL)
-	prov := provisioning.New(cfg, store, flow, creds, postapply.New(cfg, tokens, ca, gov), gov)
-	td := NewTeardownManager(cfg, prov, gov, nil, store)
+	infra := infraclient.New(cfg.InfraManagerURL, cfg.InfraManagerKey)
+	prov := provisioning.New(cfg, store, flow, creds, postapply.New(cfg, tokens, ca, gov), infra)
+	td := NewTeardownManager(cfg, infra, gov, store)
 	if cfg.AutoTeardown {
 		flow.SetSessionEndHook(func(submissionID string) {
 			if _, err := td.Start(submissionID); err != nil {
@@ -107,20 +107,15 @@ func New(cfg *config.Config) *Server {
 	return &Server{cfg: cfg, store: store, flow: flow, prov: prov, creds: creds, gov: gov, ca: ca, teardown: td}
 }
 
-// NewTeardownManager builds the VM teardown the server and cmd/fl-teardown
-// share: terraform destroy through prov, records in TEARDOWN_STATE_DIR,
-// gov_layer notifications, never in dry-run mode. tokens: provider ARM
-// token overrides (fl-teardown -token), nil for the server.
+// NewTeardownManager builds the VM teardown: destroy jobs through the infra
+// manager, records in TEARDOWN_STATE_DIR, gov_layer notifications.
 // panels: the provisioning run store whose panels show the "Cleanup" phase.
-func NewTeardownManager(cfg *config.Config, prov *provisioning.Provisioner, gov teardown.Gov, tokens map[string]string, panels teardown.Panels) *teardown.Manager {
+func NewTeardownManager(cfg *config.Config, infra teardown.Infra, gov teardown.Gov, panels teardown.Panels) *teardown.Manager {
 	dir := cfg.TeardownStateDir
 	if dir == "" {
 		dir = filepath.Join(cfg.ServiceRoot, "state", "teardown")
 	}
-	return teardown.New(teardown.Options{
-		StateDir: dir, DryRun: len(cfg.DryRunVMs) > 0,
-		Destroyer: prov, Gov: gov, Tokens: tokens, Panels: panels,
-	})
+	return teardown.New(teardown.Options{StateDir: dir, Infra: infra, Gov: gov, Panels: panels})
 }
 
 // LoadGatewayCA loads (or, on first start, creates) the orchestrator's
@@ -155,7 +150,7 @@ func (s *Server) registerRoutes(r chi.Router) {
 		r.Post("/vm-provisioning/teardown", s.postTeardown)
 		r.Get("/vm-provisioning/teardown", s.getTeardown)
 	})
-	// Token-authenticated (deploy.sh has no browser session / JWT) or
+	// Token-authenticated (the participant-run deploy.sh (p3dx-infra-manager) has no browser session / JWT) or
 	// unauthenticated by nature (SSE — EventSource can't set headers).
 	r.Post("/vm-provisioning/events", s.postEvents)
 	r.Get("/vm-provisioning/stream", s.getStream)
@@ -197,8 +192,8 @@ type usernameCtxKey struct{}
 // requireJWT verifies the caller's Keycloak access token and stashes their
 // preferred_username on the request context, mirroring p3dx-aaa's
 // verifyJWT middleware (auth.middleware.js) minus the immudb audit-log call —
-// this service's only runtime dependencies are Keycloak + the az/terraform
-// CLIs, not immudb.
+// this service's only runtime dependencies are Keycloak + the infra manager,
+// not immudb.
 func (s *Server) requireJWT(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		auth := r.Header.Get("Authorization")

@@ -147,7 +147,7 @@ type tokenInput struct {
 }
 
 // POST /p3dx/vm-provisioning/token — mint a short-lived token identifying the
-// caller, so their local terraform/participant-vm/deploy.sh run can report
+// caller, so their local deploy.sh run (p3dx-infra-manager) can report
 // progress back to their own FL dashboard.
 func (s *Server) postToken(w http.ResponseWriter, r *http.Request) {
 	username := usernameFromCtx(r)
@@ -171,7 +171,7 @@ type eventsInput struct {
 	Message string `json:"message"`
 }
 
-// POST /p3dx/vm-provisioning/events — deploy.sh posts one event per step
+// POST /p3dx/vm-provisioning/events — the participant-run deploy.sh (p3dx-infra-manager) posts one event per step
 // here. Token-authenticated rather than JWT-authenticated: the caller is a
 // local shell script with no browser session, just the token minted above.
 func (s *Server) postEvents(w http.ResponseWriter, r *http.Request) {
