@@ -1,0 +1,5 @@
+bin/
+state/
+logs/
+.env
+.git
