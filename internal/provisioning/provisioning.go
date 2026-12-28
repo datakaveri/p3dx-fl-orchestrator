@@ -91,16 +91,29 @@ type RunAutoProvisionInput struct {
 	RunKey       string // identifies this caller's own instance; guards against a duplicate spawn of the *same* run
 	SubmissionID string // ties this VM run to an FL submission, if any
 	CredentialID string // data-provider: the claimed VM credential to deliver
+
+	// Group is what the infra manager files the VM and the provider's token
+	// under (default: SubmissionID).
+	Group string
+	// Quiet: the caller tells the panels about a failure itself.
+	Quiet bool
+	// OnJob is told the infra manager's job id, so the caller can wait for
+	// the VM creation even after this run is gone.
+	OnJob func(jobID string)
+	// Ctx bounds the infra manager calls (default: none).
+	Ctx context.Context
 }
 
 // RunAutoProvision creates one VM through the infra manager and runs the
 // gateway steps on it. Meant to be called in a goroutine — it blocks until
 // the run finishes or fails, emitting events throughout to p.store.
-func (p *Provisioner) RunAutoProvision(in RunAutoProvisionInput) {
+func (p *Provisioner) RunAutoProvision(in RunAutoProvisionInput) error {
 	if _, loaded := p.activeRunKeys.LoadOrStore(in.RunKey, struct{}{}); loaded {
-		p.store.AppendEvent(in.Token, "Starting", "", "error",
-			"A provisioning run for you is already in progress — follow that one rather than starting a new one.")
-		return
+		msg := "A provisioning run for you is already in progress — follow that one rather than starting a new one."
+		if !in.Quiet {
+			p.store.AppendEvent(in.Token, "Starting", "", "error", msg)
+		}
+		return errors.New(msg)
 	}
 	defer p.activeRunKeys.Delete(in.RunKey)
 	// Whatever happens below, a VM credential claimed for this run never
@@ -114,8 +127,18 @@ func (p *Provisioner) RunAutoProvision(in RunAutoProvisionInput) {
 	}
 
 	ev := &eventLogger{p: p, token: in.Token, username: in.Username}
-	fail := func(err error) { ev.emit("Provisioning failed", "", "error", err.Error()) }
-	ctx := context.Background()
+	fail := func(err error) error {
+		if in.Quiet {
+			log.Printf("[vm-auto-provision] %s: provisioning failed: %v", in.Username, err)
+		} else {
+			ev.emit("Provisioning failed", "", "error", err.Error())
+		}
+		return err
+	}
+	ctx := in.Ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	// The VM is named after the submission (see VMName); its other resources
 	// and state also carry the role and instance key so a submission's VMs
 	// never collide.
@@ -123,8 +146,7 @@ func (p *Provisioner) RunAutoProvision(in RunAutoProvisionInput) {
 
 	health, err := p.infra.Health(ctx)
 	if err != nil {
-		fail(err)
-		return
+		return fail(err)
 	}
 	mode := ""
 	if health.DryRun {
@@ -134,8 +156,7 @@ func (p *Provisioner) RunAutoProvision(in RunAutoProvisionInput) {
 
 	workDir, err := os.MkdirTemp("", "p3dx-vm-")
 	if err != nil {
-		fail(err)
-		return
+		return fail(err)
 	}
 	keyPath := filepath.Join(workDir, "id_ed25519")
 	// Once the VM may exist, a failed run leaves this run's public key as its
@@ -151,36 +172,40 @@ func (p *Provisioner) RunAutoProvision(in RunAutoProvisionInput) {
 
 	ev.emit("SSH key", "", "running", "Generating a fresh SSH keypair for this VM")
 	if err := generateKey(keyPath, "p3dx-flo-"+name); err != nil {
-		fail(err)
-		return
+		return fail(err)
 	}
 	ev.emit("SSH key", "", "ok", "")
 	req, err := newCreateRequest(in, name, keyPath)
 	if err != nil {
-		fail(err)
-		return
+		return fail(err)
 	}
 
 	jobID, alreadyRunning, err := p.infra.CreateDeployment(ctx, req)
 	if err != nil {
-		fail(err)
-		return
+		return fail(err)
+	}
+	if in.OnJob != nil {
+		in.OnJob(jobID)
 	}
 	if alreadyRunning {
 		// That job carries another run's SSH key, not ours.
-		fail(errors.New("a VM creation for this session is already running; wait for it to finish and retry"))
-		return
+		return fail(errors.New("a VM creation for this session is already running; wait for it to finish and retry"))
 	}
 	job, err := p.infra.Wait(ctx, jobID, func(e infraclient.Event) {
 		if e.Step == "Creating VM" {
 			vmMayExist = true
 		}
+		// Its error text (codes, settings' names) is for the log only; the
+		// caller tells the panels in plain words.
+		if in.Quiet && e.Status == "error" {
+			log.Printf("[vm-auto-provision] %s: %s: %s", in.Username, e.Step, e.Message)
+			return
+		}
 		ev.emit(e.Step, e.Command, e.Status, e.Message)
 	})
 	if err != nil {
 		vmMayExist = vmMayExist || !failedBeforeVM(err)
-		fail(err)
-		return
+		return fail(err)
 	}
 	vmMayExist = true
 	out := job.Outputs
@@ -189,11 +214,14 @@ func (p *Provisioner) RunAutoProvision(in RunAutoProvisionInput) {
 	// client VM to its own session's gateway. Secrets travel over SSH stdin
 	// only (see internal/postapply), never through the infra manager.
 	if in.SubmissionID != "" && out.PublicIP != "" {
+		// The session may have been stopped while the VM was being created.
+		if p.flow.Aborted(in.SubmissionID) {
+			return fail(flauto.ErrAborted)
+		}
 		target := postapply.SSHTarget{Host: out.PublicIP, User: p.cfg.SSHUser, Port: p.cfg.SSHPort,
-			KeyPath: keyPath, KnownHosts: filepath.Join(workDir, "known_hosts")}
+			KeyPath: keyPath, KnownHosts: filepath.Join(workDir, "known_hosts"), Ctx: p.flow.Context(in.SubmissionID)}
 		if err := p.runPostApply(in, target, out.PublicIP, ev); err != nil {
-			fail(err)
-			return
+			return fail(err)
 		}
 	}
 	p.stashPrivateKey(in.Token, keyPath, true)
@@ -204,6 +232,7 @@ func (p *Provisioner) RunAutoProvision(in RunAutoProvisionInput) {
 	}
 	msg += " Download your SSH key below."
 	ev.emit("Creating VM", "", "done", msg)
+	return nil
 }
 
 // preVMCodes are the infra manager failures that happen before terraform
@@ -232,8 +261,12 @@ func newCreateRequest(in RunAutoProvisionInput, name, keyPath string) (infraclie
 	if err != nil {
 		return infraclient.CreateRequest{}, err
 	}
+	group := in.Group
+	if group == "" {
+		group = in.SubmissionID
+	}
 	return infraclient.CreateRequest{
-		Workload: Workload, Group: in.SubmissionID, Name: name, Role: in.Role, Owner: in.Username,
+		Workload: Workload, Group: group, Name: name, Role: in.Role, Owner: in.Username,
 		InstanceKey:  InstanceKey(in.Role, in.Username),
 		SSHPublicKey: strings.TrimSpace(string(pub)), SSHPrivateKey: string(priv),
 	}, nil

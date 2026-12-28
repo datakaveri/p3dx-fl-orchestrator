@@ -144,3 +144,25 @@ func TestWaitToleratesBlipsButNotForever(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+func TestTokens(t *testing.T) {
+	var query []string
+	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/infra/v1/tokens" {
+			t.Errorf("%s %s", r.Method, r.URL.Path)
+		}
+		query = append(query, r.URL.RawQuery)
+		_, _ = w.Write([]byte(`{"status":"SUCCESS","tokens":[{"group":"c1","owner":"alice","expiresAt":"2026-12-26T10:00:00Z"}]}`))
+	})
+	got, err := c.Tokens(context.Background(), "fl", "c1", "")
+	if err != nil || len(got) != 1 || got[0].Owner != "alice" || got[0].Group != "c1" ||
+		!got[0].ExpiresAt.Equal(time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)) {
+		t.Fatalf("tokens = %+v, %v", got, err)
+	}
+	if _, err := c.Tokens(context.Background(), "fl", "", "bob"); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(query, " ") != "group=c1&workload=fl owner=bob&workload=fl" {
+		t.Fatalf("queries = %v", query)
+	}
+}

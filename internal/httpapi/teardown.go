@@ -44,6 +44,15 @@ func (s *Server) postTeardown(w http.ResponseWriter, r *http.Request) {
 	if !s.teardownAllowed(w, r, id) {
 		return
 	}
+	// A queued session deletes its own VMs when it ends; nobody pulls them
+	// away from under it.
+	if s.jobs != nil {
+		if job, ok := s.jobs.Get(id); ok && !job.Ended() {
+			writeJSON(w, http.StatusConflict, j{"status": "FAILED", "error": "SESSION_RUNNING",
+				"message": "This session is still running. Its machines are deleted by themselves when it ends."})
+			return
+		}
+	}
 	rec, err := s.teardown.Start(id)
 	if err != nil {
 		log.Printf("[fl-orchestrator] submission %s: teardown: %v", id, err)

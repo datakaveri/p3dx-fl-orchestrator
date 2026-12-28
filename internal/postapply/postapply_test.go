@@ -100,6 +100,9 @@ func fakeSSH(dir string, args []string) int {
 	case strings.Contains(remote, "docker inspect"):
 		fmt.Println("healthy")
 	case strings.Contains(remote, "docker compose"):
+	case strings.Contains(remote, "sudo tee "):
+	case remote == "sleep-test":
+		time.Sleep(30 * time.Second)
 	default:
 		fmt.Fprintln(os.Stderr, "unexpected remote command")
 		return 3

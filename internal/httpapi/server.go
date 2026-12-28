@@ -18,14 +18,19 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/golang-jwt/jwt/v5"
 
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/config"
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/flauto"
+	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/fljob"
+	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/flrun"
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/gatewayca"
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/govclient"
+	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/govjob"
+	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/gwtoken"
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/infraclient"
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/keycloak"
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/postapply"
@@ -48,6 +53,12 @@ type Server struct {
 	ca    *gatewayca.CA
 	// teardown deletes a session's VMs once it is over (and on request).
 	teardown *teardown.Manager
+
+	// Queue mode (FL_RMQ_URL), all nil without it; see queue.go.
+	runner *flrun.Runner
+	jobs   *fljob.Store
+	keys   *gwtoken.Signer
+	infra  *infraclient.Client
 }
 
 // ContractSource reads a submission's contract parties from gov_layer
@@ -57,11 +68,19 @@ type ContractSource interface {
 }
 
 func New(cfg *config.Config) *Server {
+	// Queue mode: the saved jobs answer what gov_layer is asked otherwise, and
+	// the orchestrator signs its session gateways' tokens itself.
+	var jobs *fljob.Store
+	var keys *gwtoken.Signer
+	if cfg.QueueMode() {
+		jobs, keys = loadQueueState(cfg)
+	}
 	// Runs live on disk so their panels can be reopened after a restart.
 	store := vmsession.NewStore()
 	if cfg.FLOutputStateDir != "" {
 		var err error
-		store, err = vmsession.NewPersistentStore(filepath.Join(cfg.FLOutputStateDir, "runs"), cfg.RunRetention)
+		store, err = vmsession.NewPersistentStore(filepath.Join(cfg.FLOutputStateDir, "runs"), cfg.RunRetention,
+			func(submissionID string) bool { return carriesOn(jobs, submissionID) })
 		if err != nil {
 			log.Fatalf("[fl-orchestrator] provisioning run store: %v", err)
 		}
@@ -73,7 +92,11 @@ func New(cfg *config.Config) *Server {
 		log.Fatalf("[fl-orchestrator] gateway CA: %v", err)
 	}
 	tokens := keycloak.NewTokenSource(cfg.KeycloakBaseURL, cfg.KeycloakRealm, cfg.KeycloakClientID, cfg.KeycloakClientSecret)
-	flow := flauto.NewManager(store, tokens.Token, cfg.GatewayRESTPort)
+	gatewayToken := tokens.Token
+	if keys != nil {
+		gatewayToken = keys.OrchestratorToken
+	}
+	flow := flauto.NewManager(store, gatewayToken, cfg.GatewayRESTPort)
 	flow.ConfigureOutput(flauto.OutputConfig{
 		GovLayerURL: cfg.GovLayerURL, VMFlotillaDir: cfg.VMFlotillaDir,
 		SSHUser: cfg.SSHUser, SSHPort: cfg.SSHPort,
@@ -85,26 +108,63 @@ func New(cfg *config.Config) *Server {
 	gov := govclient.New(cfg.GovLayerURL, tokens.Token)
 	// gov_layer's /p3dx/internal routes live at its server root, AAA_URL.
 	gov.SetRootURL(cfg.AAAURL)
-	flow.SetFLConfigSource(gov)
+	var contracts interface {
+		ContractSource
+		flauto.FLConfigSource
+		postapply.ContractGate
+		teardown.Gov
+	} = gov
+	if jobs != nil {
+		contracts = jobs
+	}
+	flow.SetFLConfigSource(contracts)
 	// Runs reloaded from disk keep receiving their submission's FL events
-	// (training rounds, session finished, output collected).
-	for token, submissionID := range store.Resumable() {
-		flow.RegisterProviderToken(submissionID, token)
+	// (training rounds, session finished, output collected). Queued jobs take
+	// up their runs themselves.
+	if jobs == nil {
+		for token, submissionID := range store.Resumable() {
+			flow.RegisterProviderToken(submissionID, token)
+		}
 	}
 	creds := vmcred.NewStore(cfg.VMCredentialClaimTTL)
 	infra := infraclient.New(cfg.InfraManagerURL, cfg.InfraManagerKey)
-	prov := provisioning.New(cfg, store, flow, creds, postapply.New(cfg, tokens, ca, gov), infra)
-	td := NewTeardownManager(cfg, infra, gov, store)
-	if cfg.AutoTeardown {
+	post := postapply.New(cfg, tokens, ca, contracts)
+	if keys != nil {
+		post.UseOwnTokens(cfg.AAAPublicURL, cfg.AAAPublicURL+"/p3dx/fl/gateway-keys")
+	}
+	prov := provisioning.New(cfg, store, flow, creds, post, infra)
+	var panels teardown.Panels = store
+	if jobs != nil {
+		panels = cleanupPanels{store}
+	}
+	td := NewTeardownManager(cfg, infra, contracts, panels)
+	if jobs != nil {
+		td.PlainReasons = true
+		// A queued session that failed may still have a VM being created.
+		td.BusyWait = 10 * time.Minute
+	}
+	if cfg.AutoTeardown && jobs == nil {
 		flow.SetSessionEndHook(func(submissionID string) {
 			if _, err := td.Start(submissionID); err != nil {
 				log.Printf("[fl-orchestrator] submission %s: VM teardown: %v", submissionID, err)
 			}
 		})
 	}
-	// Teardowns a restart interrupted carry on.
-	go td.Resume()
-	return &Server{cfg: cfg, store: store, flow: flow, prov: prov, creds: creds, gov: gov, ca: ca, teardown: td}
+	// Teardowns a restart interrupted carry on (in queue mode from Start).
+	if jobs == nil {
+		go td.Resume()
+	}
+	s := &Server{cfg: cfg, store: store, flow: flow, prov: prov, creds: creds, gov: contracts, ca: ca, teardown: td,
+		jobs: jobs, keys: keys, infra: infra}
+	if jobs != nil {
+		s.runner = flrun.New(flrun.Options{
+			Jobs: jobs, Runs: store, Flow: flow, Prov: prov, Creds: creds, Infra: infra, Teardown: td,
+			Gov: govjob.New(cfg.GovLayerURL, tokens.Token), OutputDir: cfg.OutputDir,
+		}, flrun.Waits{Token: cfg.TokenWait, Report: cfg.ReportInterval})
+		flow.SetWatcher(s.runner)
+		flow.SetWaits(cfg.JoinWait, 0, 0)
+	}
+	return s
 }
 
 // NewTeardownManager builds the VM teardown: destroy jobs through the infra
@@ -140,6 +200,10 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) registerRoutes(r chi.Router) {
+	if s.runner != nil {
+		s.registerQueueRoutes(r)
+		return
+	}
 	r.Group(func(r chi.Router) {
 		r.Use(s.requireJWT)
 		r.Post("/vm-provisioning/auto-create", s.postAutoCreate)
@@ -218,12 +282,16 @@ func (s *Server) requireJWT(next http.Handler) http.Handler {
 		ctx := context.WithValue(r.Context(), usernameCtxKey{}, username)
 		if claims, ok := tok.Claims.(jwt.MapClaims); ok {
 			ctx = context.WithValue(ctx, rolesCtxKey{}, realmRoles(claims))
+			subject, _ := claims["sub"].(string)
+			ctx = context.WithValue(ctx, subjectCtxKey{}, subject)
 		}
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 
 type rolesCtxKey struct{}
+
+type subjectCtxKey struct{}
 
 // operatorRole is the realm role of the FL operator, who starts a session's
 // server VM from the FL Orchestrator page on the output owner's behalf.

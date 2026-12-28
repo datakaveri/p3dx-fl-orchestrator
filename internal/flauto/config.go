@@ -68,6 +68,19 @@ var flotillaQuicksetupConfig = map[string]any{
 	},
 }
 
+// CheckFLConfig reports why a session could not be run with fl, or nil.
+func CheckFLConfig(fl *govclient.FLRunConfig) error {
+	_, err := sessionConfigFor(fl)
+	return err
+}
+
+// ModelID is the model every session trains.
+func ModelID() string {
+	client, _ := flotillaQuicksetupConfig["client_training_config"].(map[string]any)
+	id, _ := client["model_id"].(string)
+	return id
+}
+
 // sessionConfigFor returns the federated_learning_config for a session from
 // its contract's fl_config, which is required. The values are range-checked —
 // flo_server retries a config it cannot run forever — and applied to a deep

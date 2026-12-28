@@ -229,3 +229,46 @@ func TestLegacyTokenNamedFilesMigrate(t *testing.T) {
 		t.Fatal("migrated run not resumable after reload")
 	}
 }
+
+// A run of a submission that carries on over a restart is not marked failed.
+func TestRestartKeepsRunsThatCarryOn(t *testing.T) {
+	dir := t.TempDir()
+	s, err := NewPersistentStore(dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	carries := s.CreateRun(RunInfo{Username: "a", Role: "user", SubmissionID: "job-1", VMName: "vm"})
+	dies := s.CreateRun(RunInfo{Username: "a", Role: "user", SubmissionID: "job-2", VMName: "vm"})
+	s.AppendEvent(carries, "Azure access", "", "running", "waiting")
+	s.AppendEvent(dies, "Azure access", "", "running", "waiting")
+
+	again, err := NewPersistentStore(dir, 0, func(id string) bool { return id == "job-1" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	kept, _ := again.Get(carries)
+	lost, _ := again.Get(dies)
+	if kept.Status != "running" || len(kept.Events) != 1 || lost.Status != "error" || len(lost.Events) != 2 {
+		t.Fatalf("kept = %+v\nlost = %+v", kept, lost)
+	}
+}
+
+// A failed run stays failed, also after the clean-up's "done" and a restart.
+func TestFailLatchesTheStatus(t *testing.T) {
+	dir := t.TempDir()
+	s, err := NewPersistentStore(dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := s.CreateRun(RunInfo{Username: "a", Role: "user", SubmissionID: "job-1", VMName: "vm"})
+	if !s.Fail(run, "Starting", "no access") || s.Fail("unknown", "x", "y") {
+		t.Fatal("Fail")
+	}
+	s.AppendEvent(run, "Cleanup", "", "running", "deleting")
+	s.AppendEvent(run, "Cleanup", "", "done", "deleted")
+	for _, store := range []*Store{s, func() *Store { again, _ := NewPersistentStore(dir, 0); return again }()} {
+		if got, _ := store.Get(run); got.Status != "error" || len(got.Events) != 3 || !got.VMReady {
+			t.Fatalf("run = %+v", got)
+		}
+	}
+}

@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -68,6 +69,9 @@ type Session struct {
 	Events       []Event   `json:"events"`
 	CreatedAt    time.Time `json:"createdAt"`
 	UpdatedAt    time.Time `json:"updatedAt"`
+
+	// Failed latches Status at "error", whatever is reported later.
+	Failed bool `json:"failed,omitempty"`
 	// rev counts changes: the SSE stream re-sends on any change (an event
 	// replaced in place keeps len(Events)), and persistence skips a write
 	// that a newer one already overtook.
@@ -84,6 +88,8 @@ type Store struct {
 	writeMu   sync.Mutex
 	written   map[string]uint64 // token -> rev last written to disk
 	restarted map[string]bool   // tokens Load marked as killed by a restart
+	// keep names the submissions whose runs a restart does not end.
+	keep []func(submissionID string) bool
 }
 
 // NewStore returns a memory-only store (tests, cmd/postapply).
@@ -94,9 +100,11 @@ func NewStore() *Store {
 // NewPersistentStore returns a store that keeps every run as
 // <dir>/<sha256(token)>.json (dir 0700, files 0600) and loads the runs already there. A run that was still
 // provisioning when the previous process stopped can never finish (its
-// terraform child and SSH key died with it), so it is marked failed.
-func NewPersistentStore(dir string, retention time.Duration) (*Store, error) {
+// terraform child and SSH key died with it), so it is marked failed — unless
+// keep says its submission carries on (a queued job that is still waiting).
+func NewPersistentStore(dir string, retention time.Duration, keep ...func(submissionID string) bool) (*Store, error) {
 	s := NewStore()
+	s.keep = keep
 	if retention > 0 {
 		s.retention = retention
 	}
@@ -190,7 +198,8 @@ func (s *Store) load() error {
 		}
 		// An auto-create run (it has a VMName) may die before its first
 		// event; a bare deploy.sh token ("idle", no VMName) is still usable.
-		if !session.VMReady && (session.Status == "running" || (session.Status == "idle" && session.VMName != "")) {
+		if !session.VMReady && !s.kept(session.SubmissionID) &&
+			(session.Status == "running" || (session.Status == "idle" && session.VMName != "")) {
 			// Not via appendLocked: that would latch VMReady, but this run
 			// has no VM key to download — it died with the old process.
 			session.Events = append(session.Events, Event{
@@ -214,6 +223,10 @@ func (s *Store) load() error {
 		s.write(w)
 	}
 	return nil
+}
+
+func (s *Store) kept(submissionID string) bool {
+	return slices.ContainsFunc(s.keep, func(k func(string) bool) bool { return k(submissionID) })
 }
 
 // Resumable lists the loaded runs that belong to a submission and survived
@@ -351,6 +364,17 @@ func (s *Store) AppendEvent(token, step, command, status, message string) bool {
 	return s.putEvent(token, Event{Step: step, Command: command, Status: status, Message: message}, false)
 }
 
+// Fail records an error the run stays failed after: the VM clean-up that
+// follows reports "done", which must not make a failed session look complete.
+func (s *Store) Fail(token, step, message string) bool {
+	s.mu.Lock()
+	if session, ok := s.sessions[token]; ok {
+		session.Failed = true
+	}
+	s.mu.Unlock()
+	return s.putEvent(token, Event{Step: step, Status: "error", Message: message}, false)
+}
+
 // ReplaceEvent records ev in place of the run's latest event with the same
 // step (appending if there is none) — for progress that would otherwise
 // flood the log, like one "Training round" event per round.
@@ -389,6 +413,9 @@ func (s *Store) putEvent(token string, ev Event, replace bool) bool {
 	}
 	if ev.Status == "done" || ev.Status == "error" {
 		session.VMReady = true
+	}
+	if session.Failed {
+		session.Status = "error"
 	}
 	session.UpdatedAt = time.Now()
 	w := s.prepareLocked(token)

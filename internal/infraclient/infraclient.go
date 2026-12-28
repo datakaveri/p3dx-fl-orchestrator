@@ -22,6 +22,8 @@ const (
 	CodeTokenNeeded = "AZURE_TOKEN_NEEDED" // destroy: provider token missing, expiring or rejected
 	CodeDryRun      = "DRY_RUN"            // destroy: the infra manager is in dry-run mode
 	CodeNotFound    = "DEPLOYMENT_NOT_FOUND"
+	CodeJobNotFound = "JOB_NOT_FOUND"
+	CodeBusy        = "DEPLOYMENT_BUSY" // destroy: the VM is still being created
 )
 
 // Error is an error the infra manager reported, either as an HTTP error body
@@ -50,6 +52,8 @@ var (
 	ErrTokenNeeded = &Error{Code: CodeTokenNeeded}
 	ErrDryRun      = &Error{Code: CodeDryRun}
 	ErrNotFound    = &Error{Code: CodeNotFound}
+	ErrJobNotFound = &Error{Code: CodeJobNotFound}
+	ErrBusy        = &Error{Code: CodeBusy}
 )
 
 // Event is one progress line of a job (seq starts at 1).
@@ -233,6 +237,30 @@ func (c *Client) Job(ctx context.Context, id string, after int) (*Job, error) {
 	return &out.Job, nil
 }
 
+// Token describes a stored provider Azure token; the token itself is never
+// returned.
+type Token struct {
+	Group     string    `json:"group"`
+	Owner     string    `json:"owner"`
+	ExpiresAt time.Time `json:"expiresAt"`
+}
+
+// Tokens lists the stored tokens of a workload, of one group and/or owner.
+func (c *Client) Tokens(ctx context.Context, workload, group, owner string) ([]Token, error) {
+	var out struct {
+		Tokens []Token `json:"tokens"`
+	}
+	q := url.Values{"workload": {workload}}
+	if group != "" {
+		q.Set("group", group)
+	}
+	if owner != "" {
+		q.Set("owner", owner)
+	}
+	err := c.do(ctx, http.MethodGet, "/tokens?"+q.Encode(), nil, &out)
+	return out.Tokens, err
+}
+
 // Health reports whether the infra manager is up and in dry-run mode.
 func (c *Client) Health(ctx context.Context) (*Health, error) {
 	var out Health
@@ -265,7 +293,7 @@ func (c *Client) Wait(ctx context.Context, jobID string, onEvent func(Event)) (*
 			if job.State != JobRunning {
 				return job, job.Err()
 			}
-		case ctx.Err() != nil || errors.Is(err, &Error{Code: "JOB_NOT_FOUND"}):
+		case ctx.Err() != nil || errors.Is(err, ErrJobNotFound):
 			return nil, err
 		default:
 			if failures++; failures >= maxPollFailures {

@@ -118,6 +118,9 @@ func TestRunPreVMFailureShowsInfraMessageAndOffersNoKey(t *testing.T) {
 	p.RunAutoProvision(RunAutoProvisionInput{Token: token, Username: "alice", Role: "user", RunKey: "rk"})
 
 	evs := p.events(token)
+	if evs[len(evs)-2] != "Azure access|error|"+msg {
+		t.Errorf("events = %v", evs)
+	}
 	if last := evs[len(evs)-1]; last != "Provisioning failed|error|"+msg {
 		t.Errorf("last event = %q", last)
 	}

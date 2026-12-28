@@ -34,6 +34,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/floutput"
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/postapply"
 )
 
@@ -208,12 +209,12 @@ func (m *Manager) collect(submissionID string, s *submissionState) (string, erro
 	if err != nil {
 		return "", err
 	}
-	target, err := m.ownerSSHTarget(submissionID, ip)
+	target, err := m.ownerSSHTarget(context.Background(), submissionID, ip)
 	if err != nil {
 		return "", err
 	}
 
-	metrics, err := m.queryPast(ip, pool, sid)
+	metrics, err := m.queryPast(context.Background(), ip, pool, sid)
 	if err != nil {
 		return "", err
 	}
@@ -325,7 +326,7 @@ func (m *Manager) gatewayCA() (*x509.CertPool, error) {
 	return pool, nil
 }
 
-func (m *Manager) ownerSSHTarget(submissionID, ip string) (sshRunner, error) {
+func (m *Manager) ownerSSHTarget(ctx context.Context, submissionID, ip string) (sshRunner, error) {
 	if m.out.StateDir == "" {
 		return nil, fmt.Errorf("no saved SSH access to the server VM (state dir not configured)")
 	}
@@ -335,7 +336,7 @@ func (m *Manager) ownerSSHTarget(submissionID, ip string) (sshRunner, error) {
 		return nil, fmt.Errorf("no saved SSH key for this session's server VM (%s)", key)
 	}
 	t := postapply.SSHTarget{Host: ip, User: m.out.SSHUser, Port: m.out.SSHPort,
-		KeyPath: key, KnownHosts: filepath.Join(dir, ownerKnownHostsFile)}
+		KeyPath: key, KnownHosts: filepath.Join(dir, ownerKnownHostsFile), Ctx: ctx}
 	if m.newSSH != nil {
 		return m.newSSH(t), nil
 	}
@@ -355,7 +356,7 @@ type pastSession struct {
 // queryPast reads the finished session's state from flo_server, retrying a
 // few times: right after /execute_command returns, Redis may not be final
 // yet (/query_past answers 400 "running" or 404 "not_found").
-func (m *Manager) queryPast(ip string, pool *x509.CertPool, sid string) (*pastSession, error) {
+func (m *Manager) queryPast(ctx context.Context, ip string, pool *x509.CertPool, sid string) (*pastSession, error) {
 	attempts, wait := m.queryPastAttempts, m.queryPastWait
 	if attempts <= 0 {
 		attempts = 5
@@ -367,13 +368,17 @@ func (m *Manager) queryPast(ip string, pool *x509.CertPool, sid string) (*pastSe
 	var lastErr error
 	for i := 0; i < attempts; i++ {
 		if i > 0 {
-			time.Sleep(wait)
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(wait):
+			}
 		}
 		req, err := m.gatewayRequest(http.MethodGet, u, nil)
 		if err != nil {
 			return nil, err
 		}
-		resp, err := httpsClient(pool, 30*time.Second).Do(req)
+		resp, err := httpsClient(pool, 30*time.Second).Do(req.WithContext(ctx))
 		if err != nil {
 			lastErr = err
 			continue
@@ -439,6 +444,52 @@ func (m *Manager) latestModel(t sshRunner, sid string) (string, int, int64, erro
 		return "", 0, 0, fmt.Errorf("stat %s: unexpected output %q", file, truncate(st, 80))
 	}
 	return file, round, size, nil
+}
+
+// FetchOutput reads a finished session's metrics and locates its final model
+// on the server VM, for the caller to store (queue mode; the other mode
+// uploads it to gov_layer itself, see collect).
+func (m *Manager) FetchOutput(ctx context.Context, submissionID string) (*floutput.Source, error) {
+	sid := fileSID(submissionID)
+	ip, pool, err := m.resolveOwner(submissionID, m.lookup(submissionID))
+	if err != nil {
+		return nil, err
+	}
+	target, err := m.ownerSSHTarget(ctx, submissionID, ip)
+	if err != nil {
+		return nil, err
+	}
+	ps, err := m.queryPast(ctx, ip, pool, sid)
+	if err != nil {
+		return nil, err
+	}
+	file, round, size, err := m.latestModel(target, sid)
+	if err != nil {
+		return nil, err
+	}
+	metrics, err := buildMetrics(ps)
+	if err != nil {
+		return nil, err
+	}
+	remote := m.checkpointDir() + "/" + shellQuote(file)
+	return &floutput.Source{
+		Metrics: metrics, Round: round, File: file, Size: size,
+		Stream: func(w io.Writer) error { return target.Stream("sudo cat "+remote, w) },
+		Inspect: func(script []byte) ([]byte, error) {
+			out, err := target.Run("sudo python3 - "+remote, script)
+			return []byte(out), err
+		},
+	}, nil
+}
+
+// DropOwnerAccess deletes the saved SSH key of a session's server VM.
+func (m *Manager) DropOwnerAccess(submissionID string) {
+	if m.out.StateDir == "" || submissionID == "" {
+		return
+	}
+	if err := os.RemoveAll(filepath.Join(m.out.StateDir, fileSID(submissionID))); err != nil {
+		log.Printf("[flauto] submission %s: remove the server VM's saved SSH key: %v", submissionID, err)
+	}
 }
 
 // pickLatestModel returns the model_<sid>_round_<N>.<ext> entry with the

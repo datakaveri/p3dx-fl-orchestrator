@@ -14,6 +14,7 @@ package postapply
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"os/exec"
@@ -28,6 +29,22 @@ type SSHTarget struct {
 	Port       string
 	KeyPath    string // empty: the default identity (manual/test runs)
 	KnownHosts string // per-run known_hosts file (trust on first use, like terraform's own connection)
+	// Ctx, when cancelled, kills the running ssh and ends any retrying.
+	Ctx context.Context
+}
+
+func (t SSHTarget) ctx() context.Context {
+	if t.Ctx == nil {
+		return context.Background()
+	}
+	return t.Ctx
+}
+
+// command is one ssh to the VM, killed when t.Ctx is cancelled.
+func (t SSHTarget) command(remote string) *exec.Cmd {
+	cmd := exec.CommandContext(t.ctx(), sshBinary, t.args(remote)...)
+	cmd.WaitDelay = 5 * time.Second // a child of ssh must not hold the pipes open
+	return cmd
 }
 
 func (t SSHTarget) args(remote string) []string {
@@ -58,7 +75,7 @@ var sshBinary = "ssh"
 // Run executes remote on the VM, feeding stdin (may be nil). The returned
 // error carries the command's own output, never stdin.
 func (t SSHTarget) Run(remote string, stdin []byte) (string, error) {
-	cmd := exec.Command(sshBinary, t.args(remote)...)
+	cmd := t.command(remote)
 	if stdin != nil {
 		cmd.Stdin = bytes.NewReader(stdin)
 	}
@@ -79,7 +96,7 @@ func (t SSHTarget) Run(remote string, stdin []byte) (string, error) {
 // (for large files: nothing is buffered here). The returned error carries the
 // command's stderr.
 func (t SSHTarget) Stream(remote string, w io.Writer) error {
-	cmd := exec.Command(sshBinary, t.args(remote)...)
+	cmd := t.command(remote)
 	var errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = w, &errb
 	if err := cmd.Run(); err != nil {
@@ -100,7 +117,11 @@ func (t SSHTarget) RunRetry(remote string, stdin []byte, attempts int, wait time
 		if out, err = t.Run(remote, stdin); err == nil {
 			return out, nil
 		}
-		time.Sleep(wait)
+		select {
+		case <-t.ctx().Done():
+			return out, err
+		case <-time.After(wait):
+		}
 	}
 	return out, err
 }

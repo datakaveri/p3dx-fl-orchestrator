@@ -14,14 +14,21 @@ var trimDashRe = regexp.MustCompile(`^-+|-+$`)
 // VMName is the name a run's VM gets. A submission's VMs are all named
 // p3dx-fl-<first 10 chars of the submission id, minus "gov-" and dashes> so
 // a VM in anyone's Azure portal is traceable to its FL session; the
-// client-chosen vmName is ignored then. Without a submission it falls back
-// to slugify(vmName), else the username.
+// client-chosen vmName is ignored then. A job id ("job-<millis>-<random>")
+// uses its last 10 characters instead: its first 10 are the same for every
+// job within ~17 minutes. Without a submission it falls back to
+// slugify(vmName), else the username.
 func VMName(submissionID, vmName, username string) string {
 	if submissionID != "" {
 		id := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(submissionID), "gov-"))
+		isJob := strings.HasPrefix(id, "job-")
 		id = slugRe.ReplaceAllString(id, "") // drops the dashes (and anything else non-alphanumeric)
 		if len(id) > 10 {
-			id = id[:10]
+			if isJob {
+				id = id[len(id)-10:]
+			} else {
+				id = id[:10]
+			}
 		}
 		if id != "" {
 			return "p3dx-fl-" + id

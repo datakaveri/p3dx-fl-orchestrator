@@ -200,7 +200,12 @@ func (s *Server) getRuns(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	submissionID := strings.TrimSpace(r.URL.Query().Get("submissionId"))
-	writeJSON(w, http.StatusOK, j{"runs": s.store.ListRuns(username, submissionID)})
+	runs := s.store.ListRuns(username, submissionID)
+	if s.runner != nil {
+		writeJSON(w, http.StatusOK, j{"runs": s.queueRuns(runs, username)})
+		return
+	}
+	writeJSON(w, http.StatusOK, j{"runs": runs})
 }
 
 // GET /p3dx/vm-provisioning/stream?token= — SSE push of one run's VM

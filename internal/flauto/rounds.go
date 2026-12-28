@@ -3,6 +3,7 @@ package flauto
 import (
 	"context"
 	"fmt"
+	"log"
 	"mime"
 	"net/http"
 	"net/url"
@@ -77,19 +78,22 @@ func roundFromDisposition(cd string) (int, bool) {
 // event, replaced in place. The returned stop cancels any in-flight request
 // and waits for the poller to exit, so no round event can land after the
 // session's final event.
-func (m *Manager) startRoundPoller(s *submissionState, ownerIP, sessionID string, maxRounds int) (stop func()) {
+func (m *Manager) startRoundPoller(submissionID string, s *submissionState, ownerIP, sessionID string, maxRounds int) (stop func()) {
 	interval := m.roundPollInterval
 	if interval <= 0 {
 		interval = defaultRoundPollInterval
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(s.ctx)
 	done := make(chan struct{})
+	s.mu.Lock()
+	expected := s.expectedProviderCount
+	s.mu.Unlock()
 	go func() {
 		defer close(done)
 		client := m.client(s, interval)
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
-		last := 0
+		last, whole := 0, time.Now() // whole: when all clients were last seen, or a round was finished
 		for {
 			select {
 			case <-ctx.Done():
@@ -98,14 +102,28 @@ func (m *Manager) startRoundPoller(s *submissionState, ownerIP, sessionID string
 			}
 			n, ok := m.latestRound(ctx, client, ownerIP, sessionID)
 			if !ok || n <= last || ctx.Err() != nil {
+				// The training waits without end for a client whose VM is gone.
+				if m.watcher == nil {
+					continue
+				}
+				if count, err := m.clientCount(s, ownerIP); err != nil || count >= expected {
+					whole = time.Now()
+				} else if time.Since(whole) > m.lostWait && ctx.Err() == nil {
+					log.Printf("[flauto] submission %s: %d of %d clients left and no round finished for %s", submissionID, count, expected, m.lostWait)
+					m.watcher.Ended(submissionID, ErrClientLost)
+					return
+				}
 				continue // round 0 = nothing aggregated yet
 			}
-			last = n
+			last, whole = n, time.Now()
 			msg := fmt.Sprintf("Round %d of %d complete", n, maxRounds)
 			if maxRounds <= 0 {
 				msg = fmt.Sprintf("Round %d complete", n)
 			}
 			m.emitReplace(s, vmsession.Event{Step: "Training round", Status: "running", Message: msg, Round: n, MaxRounds: maxRounds})
+			if m.watcher != nil {
+				m.watcher.Round(submissionID, n, maxRounds)
+			}
 		}
 	}()
 	return func() {
@@ -116,6 +134,9 @@ func (m *Manager) startRoundPoller(s *submissionState, ownerIP, sessionID string
 
 // emitReplace is emit for progress that replaces its previous event.
 func (m *Manager) emitReplace(s *submissionState, ev vmsession.Event) {
+	if s.ctx.Err() != nil {
+		return
+	}
 	s.mu.Lock()
 	tokens := make([]string, 0, len(s.tokens))
 	for t := range s.tokens {

@@ -33,6 +33,23 @@ type Runner struct {
 	http   *http.Client
 	ca     *gatewayca.CA
 	gate   ContractGate
+
+	// override, set by UseOwnTokens, is the compose override that makes a
+	// session gateway trust the orchestrator's own tokens.
+	override []byte
+}
+
+// UseOwnTokens is for queue mode: the orchestrator signs the gateway's tokens
+// itself (issuer, keys at jwksURL), and there is no gov_layer to tell that a
+// VM credential was delivered.
+func (r *Runner) UseOwnTokens(issuer, jwksURL string) {
+	quote := func(v string) string { // a YAML string; compose expands "$"
+		b, _ := json.Marshal(strings.ReplaceAll(v, "$", "$$"))
+		return string(b)
+	}
+	r.override = []byte("services:\n  gateway:\n    environment:\n" +
+		"      KEYCLOAK_ISSUER: " + quote(issuer) + "\n" +
+		"      KEYCLOAK_JWKS_URL: " + quote(jwksURL) + "\n")
 }
 
 // New builds a Runner. ca signs gateway certificates, for contracts gate
@@ -145,6 +162,12 @@ func (r *Runner) SecureGateway(t SSHTarget, serverIP, submissionID string, emit 
 		}
 	}
 
+	if r.override != nil {
+		// Compose reads this file next to docker-compose.yaml by itself.
+		if _, err := t.Run("cd "+r.home("deployment")+" && sudo tee docker-compose.override.yaml >/dev/null", r.override); err != nil {
+			return nil, fmt.Errorf("write gateway settings: %w", err)
+		}
+	}
 	emit("Securing gateway", "running", "Starting the gateway")
 	if _, err := t.Run("cd "+r.home("deployment")+" && sudo docker compose up -d --force-recreate gateway", nil); err != nil {
 		return nil, fmt.Errorf("start gateway: %w", err)
@@ -167,7 +190,11 @@ func waitHealthy(t SSHTarget, container string, timeout time.Duration) error {
 		if time.Now().After(deadline) {
 			return fmt.Errorf("%s not healthy after %s (last: %q %v)", container, timeout, strings.TrimSpace(out), err)
 		}
-		time.Sleep(5 * time.Second)
+		select {
+		case <-t.ctx().Done():
+			return t.ctx().Err()
+		case <-time.After(5 * time.Second):
+		}
 	}
 }
 
@@ -211,10 +238,12 @@ func (r *Runner) DeliverClient(t SSHTarget, in ClientInput, emit Emit) error {
 	if _, err := t.Run("cd "+r.home("")+" && sudo docker compose -f client-compose.yaml up -d", nil); err != nil {
 		return fmt.Errorf("start client: %w", err)
 	}
-	if err := r.serviceCall(r.cfg.AAAURL+"/p3dx/internal/fl/vm-credentials/"+in.CredentialID+"/delivered",
-		map[string]string{}, nil); err != nil {
-		// Delivery itself succeeded; the bookkeeping call failing is not fatal.
-		emit("Connecting to the session", "running", "Note: could not record delivery with gov_layer")
+	if r.override == nil {
+		if err := r.serviceCall(r.cfg.AAAURL+"/p3dx/internal/fl/vm-credentials/"+in.CredentialID+"/delivered",
+			map[string]string{}, nil); err != nil {
+			// Delivery itself succeeded; the bookkeeping call failing is not fatal.
+			emit("Connecting to the session", "running", "Note: could not record delivery with gov_layer")
+		}
 	}
 	emit("Connecting to the session", "ok", "Client and sidecar started; joining through the session gateway")
 	return nil

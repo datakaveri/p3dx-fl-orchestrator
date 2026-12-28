@@ -82,6 +82,10 @@ func (m *Manager) panelSummary(sub, status, msg string, parts []*Part) {
 			case StatusNeedsToken:
 				m.o.Panels.AppendEvent(r.Token, SummaryStep, "", "error", "Your VM is not deleted yet — paste a fresh Azure token")
 			default:
+				if m.PlainReasons {
+					m.o.Panels.AppendEvent(r.Token, SummaryStep, "", "error", "Your VM is not deleted yet. The platform keeps trying by itself.")
+					continue
+				}
 				m.o.Panels.AppendEvent(r.Token, SummaryStep, "", "error", "Your VM could not be deleted: "+reason)
 			}
 		}

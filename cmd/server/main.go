@@ -8,6 +8,7 @@ package main
 import (
 	"context"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -15,13 +16,24 @@ import (
 	"time"
 
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/config"
+	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/flqueue"
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/httpapi"
 )
 
 func main() {
 	config.LoadEnv()
 	cfg := config.Load()
-	if cfg.InternalServiceKey == "" {
+	if cfg.QueueMode() {
+		if err := flqueue.CheckURL(cfg.RMQURL); err != nil {
+			log.Fatalf("[fl-orchestrator] %v", err)
+		}
+		if cfg.AAAPublicURL == "" {
+			log.Fatal("[fl-orchestrator] AAA_PUBLIC_URL must be set: with FL_RMQ_URL it is this service's own address as the VMs reach it")
+		}
+		if !cfg.AutoTeardown {
+			log.Print("[fl-orchestrator] AUTO_TEARDOWN=false is ignored with FL_RMQ_URL: a session's VMs are always deleted")
+		}
+	} else if cfg.InternalServiceKey == "" {
 		log.Fatal("[fl-orchestrator] INTERNAL_SERVICE_KEY must be set: VM credentials are handed over on the internal routes")
 	}
 	if cfg.KeycloakClientSecret == "" {
@@ -39,9 +51,19 @@ func main() {
 		Handler: api.Handler(),
 	}
 
+	// Bound before any queued job is taken up: a second copy started by
+	// mistake stops here, before it can touch the first one's sessions.
+	listener, err := net.Listen("tcp", server.Addr)
+	if err != nil {
+		log.Fatalf("[ERROR] server failed: %v", err)
+	}
+	work, stopWork := context.WithCancel(context.Background())
+	defer stopWork()
+	api.Start(work) // a no-op without FL_RMQ_URL
+
 	go func() {
 		log.Printf("[fl-orchestrator] running on port %s (infra manager: %s)", cfg.Port, cfg.InfraManagerURL)
-		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("[ERROR] server failed: %v", err)
 		}
 	}()
@@ -49,6 +71,7 @@ func main() {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	<-stop
+	stopWork()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

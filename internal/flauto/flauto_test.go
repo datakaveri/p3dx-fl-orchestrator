@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -36,6 +37,8 @@ type gateway struct {
 	// /execute_command blocked (a running session) until it is closed.
 	latestGM http.HandlerFunc
 	execHold chan struct{}
+	lost     atomic.Bool // one client is gone
+	status   string      // what /get_status says; "" = 503
 }
 
 func newGateway(t *testing.T) *gateway {
@@ -45,6 +48,10 @@ func newGateway(t *testing.T) *gateway {
 		g.mu.Lock()
 		g.auths = append(g.auths, r.Header.Get("Authorization"))
 		g.mu.Unlock()
+		if g.lost.Load() {
+			_, _ = w.Write([]byte(`{"clients":{"a":{}}}`))
+			return
+		}
 		_, _ = w.Write([]byte(`{"clients":{"a":{},"b":{}}}`))
 	})
 	mux.HandleFunc("/execute_command", func(w http.ResponseWriter, r *http.Request) {
@@ -58,6 +65,15 @@ func newGateway(t *testing.T) *gateway {
 		}
 		_, _ = w.Write([]byte(`{"message":"done"}`))
 		close(g.execDone)
+	})
+	mux.HandleFunc("/get_status", func(w http.ResponseWriter, r *http.Request) {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		if g.status == "" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = w.Write([]byte(`{"status":"` + g.status + `"}`))
 	})
 	mux.HandleFunc("/get_latest_gm", func(w http.ResponseWriter, r *http.Request) {
 		g.mu.Lock()

@@ -91,10 +91,25 @@ type Config struct {
 	// holds one teardown record per submission (<submission>.json).
 	TeardownStateDir string
 
-	VMCredentialClaimTTL time.Duration // VM_CREDENTIAL_CLAIM_TTL (default 30m)
+	VMCredentialClaimTTL time.Duration // VM_CREDENTIAL_CLAIM_TTL (default 30m; 90m in queue mode)
 	OwnerWaitTimeout     time.Duration // OWNER_WAIT_TIMEOUT (default 45m)
 	GatewayReadyTimeout  time.Duration // GATEWAY_READY_TIMEOUT (default 5m)
+
+	// --- Queue mode (on only when FL_RMQ_URL is set): the refined gov_layer
+	// puts FL jobs on a RabbitMQ queue and this service runs them on its own.
+	// AAA_PUBLIC_URL is then this service's own address as the VMs reach it.
+
+	RMQURL         string        // FL_RMQ_URL — holds the password, never log it
+	RMQQueue       string        // FL_RMQ_QUEUE (default fl-request)
+	JobsDir        string        // FL_JOBS_DIR (default <ServiceRoot>/state/fl-jobs): saved jobs, signing key
+	OutputDir      string        // FL_OUTPUT_DIR (default <ServiceRoot>/state/fl-output): saved results
+	TokenWait      time.Duration // FL_TOKEN_WAIT (default 2h): how long to wait for an Azure token
+	JoinWait       time.Duration // FL_JOIN_WAIT (default 30m): how long to wait for all clients to join
+	ReportInterval time.Duration // FL_REPORT_INTERVAL (default 2m): heartbeat to gov_layer
 }
+
+// QueueMode reports whether FL jobs come from the queue.
+func (c *Config) QueueMode() bool { return c.RMQURL != "" }
 
 // LoadEnv loads the service's own .env with OVERRIDE semantics, matching
 // gov_layer's config.LoadEnv. A missing .env is non-fatal.
@@ -105,6 +120,13 @@ func LoadEnv() {
 // Load reads configuration from the environment.
 func Load() *Config {
 	root := serviceRoot()
+
+	// A VM credential must survive the whole VM creation, and in queue mode
+	// all VMs are created before any client needs it.
+	claimTTL := 30 * time.Minute
+	if os.Getenv("FL_RMQ_URL") != "" {
+		claimTTL = 90 * time.Minute
+	}
 
 	return &Config{
 		Port:    getEnv("PORT", "3002"),
@@ -146,9 +168,17 @@ func Load() *Config {
 		AutoTeardown:     getEnvBool("AUTO_TEARDOWN", true),
 		TeardownStateDir: resolvePath(root, getEnv("TEARDOWN_STATE_DIR", filepath.Join("state", "teardown"))),
 
-		VMCredentialClaimTTL: getEnvDuration("VM_CREDENTIAL_CLAIM_TTL", 30*time.Minute),
+		VMCredentialClaimTTL: getEnvDuration("VM_CREDENTIAL_CLAIM_TTL", claimTTL),
 		OwnerWaitTimeout:     getEnvDuration("OWNER_WAIT_TIMEOUT", 45*time.Minute),
 		GatewayReadyTimeout:  getEnvDuration("GATEWAY_READY_TIMEOUT", 5*time.Minute),
+
+		RMQURL:         os.Getenv("FL_RMQ_URL"),
+		RMQQueue:       getEnv("FL_RMQ_QUEUE", "fl-request"),
+		JobsDir:        resolvePath(root, getEnv("FL_JOBS_DIR", filepath.Join("state", "fl-jobs"))),
+		OutputDir:      resolvePath(root, getEnv("FL_OUTPUT_DIR", filepath.Join("state", "fl-output"))),
+		TokenWait:      getEnvDuration("FL_TOKEN_WAIT", 2*time.Hour),
+		JoinWait:       getEnvDuration("FL_JOIN_WAIT", 30*time.Minute),
+		ReportInterval: getEnvDuration("FL_REPORT_INTERVAL", 2*time.Minute),
 	}
 }
 

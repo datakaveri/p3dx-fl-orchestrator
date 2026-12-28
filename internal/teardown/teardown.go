@@ -112,6 +112,14 @@ func (m *Manager) SetProgress(f func(line string)) { m.o.Progress = f }
 type Manager struct {
 	o Options
 
+	// How long a destroy waits while the infra manager is still creating the
+	// VM (0: it fails at once), and how often it asks again (0: 5s). Set
+	// before any teardown starts.
+	BusyWait, BusyRetry time.Duration
+	// PlainReasons: what went wrong is said in plain words; the infra
+	// manager's own text goes to the log only.
+	PlainReasons bool
+
 	mu      sync.Mutex
 	running map[string]*run // submission -> in-flight run
 	records map[string]*Record
@@ -318,6 +326,37 @@ func (m *Manager) Run(ctx context.Context, submissionID string) (*Record, error)
 	return m.snapshot(rec), nil
 }
 
+// Running reports whether a teardown of the submission is in progress.
+func (m *Manager) Running(submissionID string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, ok := m.running[submissionID]
+	return ok
+}
+
+// Unfinished returns the records that still have VMs to delete.
+func (m *Manager) Unfinished() []*Record {
+	var out []*Record
+	entries, _ := os.ReadDir(m.o.StateDir)
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(m.o.StateDir, e.Name()))
+		if err != nil {
+			continue
+		}
+		var rec Record
+		if json.Unmarshal(b, &rec) != nil || rec.SubmissionID == "" {
+			continue
+		}
+		if rec.Status == RecordRunning || rec.Status == RecordIncomplete {
+			out = append(out, &rec)
+		}
+	}
+	return out
+}
+
 // Retry retries one provider's part if it needs a token or failed (gov_layer
 // calls it once the provider pasted a fresh token). ErrNoPending otherwise.
 func (m *Manager) Retry(submissionID, username string) (*Record, error) {
@@ -402,9 +441,15 @@ func (m *Manager) loop(ctx context.Context, submissionID string, rec *Record) {
 		if !again {
 			return
 		}
-		if err := m.discover(ctx, rec); err != nil {
+		// On a copy: Get and Retry read rec while discover works.
+		fresh := m.snapshot(rec)
+		if err := m.discover(ctx, fresh); err != nil {
 			log.Printf("[teardown] %s: list VMs: %v", submissionID, err)
+			continue
 		}
+		m.mu.Lock()
+		*rec = *fresh
+		m.mu.Unlock()
 	}
 }
 
@@ -504,19 +549,35 @@ func (m *Manager) dryRun(ctx context.Context) bool {
 // returns terraform's summary lines. A deployment that is already gone is
 // no failure.
 func (m *Manager) destroy(ctx context.Context, sub string, p *Part, planOnly bool) ([]string, error) {
-	id, err := m.o.Infra.Destroy(ctx, provisioning.Workload, provisioning.VMName(sub, "", ""), p.StateKey, planOnly)
-	if errors.Is(err, infraclient.ErrNotFound) {
-		return nil, nil
+	every := m.BusyRetry
+	if every <= 0 {
+		every = 5 * time.Second
 	}
-	if err != nil {
-		return nil, err
+	giveUp := time.Now().Add(m.BusyWait)
+	for {
+		id, err := m.o.Infra.Destroy(ctx, provisioning.Workload, provisioning.VMName(sub, "", ""), p.StateKey, planOnly)
+		if errors.Is(err, infraclient.ErrNotFound) {
+			return nil, nil
+		}
+		// The VM is still being created: ask again once that may be over.
+		if errors.Is(err, infraclient.ErrBusy) && time.Now().Before(giveUp) {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(every):
+				continue
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
+		job, err := m.o.Infra.Wait(ctx, id, nil)
+		var summary []string
+		if job != nil {
+			summary = job.Summary
+		}
+		return summary, err
 	}
-	job, err := m.o.Infra.Wait(ctx, id, nil)
-	var summary []string
-	if job != nil {
-		summary = job.Summary
-	}
-	return summary, err
 }
 
 // part destroys one part's VM and records the outcome.
@@ -563,6 +624,9 @@ func (m *Manager) part(ctx context.Context, rec *Record, p *Part) {
 			"Paste a fresh Azure token so your FL client VM can be deleted ("+msg+").")
 	default:
 		reason := shortReason(err)
+		if m.PlainReasons {
+			reason = "It could not be deleted yet. The platform keeps trying by itself."
+		}
 		set(StatusFailed, reason, summary)
 		m.panelPart(sub, p, "error", reason)
 		log.Printf("[teardown] %s: %s: %v", sub, p.StateKey, err)
