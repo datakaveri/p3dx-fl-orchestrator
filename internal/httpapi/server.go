@@ -230,19 +230,24 @@ func (s *Server) registerRoutes(r chi.Router) {
 	})
 }
 
-// corsMiddleware reflects the request Origin, matching the other Go services
-// in this workspace (p3dx_gov_layer's server.go).
+// corsMiddleware lets only the pages of the websites in CORS_ORIGINS call this
+// service from a browser. Calls without an Origin (the VMs, other services) are
+// not affected.
 func (s *Server) corsMiddleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		origin := r.Header.Get("Origin")
-		if origin == "" {
-			w.Header().Set("Access-Control-Allow-Origin", "*")
-		} else {
-			w.Header().Set("Access-Control-Allow-Origin", origin)
-			w.Header().Add("Vary", "Origin")
+	var allowed []string
+	for _, o := range strings.Split(s.cfg.CORSRaw, ",") {
+		// A browser sends lower case and no slash at the end.
+		if o = strings.ToLower(strings.TrimRight(strings.TrimSpace(o), "/")); o != "" {
+			allowed = append(allowed, o)
 		}
-		w.Header().Set("Access-Control-Allow-Methods", "GET,POST,OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type,Authorization,X-Internal-Key")
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Add("Vary", "Origin")
+		if origin := r.Header.Get("Origin"); slices.Contains(allowed, origin) {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Access-Control-Allow-Methods", "GET,POST,OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type,Authorization,X-Internal-Key")
+		}
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return

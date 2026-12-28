@@ -18,7 +18,7 @@ import (
 // Config holds every tunable used by the service.
 type Config struct {
 	Port    string // PORT (default 3002)
-	CORSRaw string // CORS_ORIGINS
+	CORSRaw string // CORS_ORIGINS: the websites whose pages may call this service, comma separated
 
 	KeycloakBaseURL string // KEYCLOAK_BASE_URL
 	KeycloakRealm   string // KEYCLOAK_REALM

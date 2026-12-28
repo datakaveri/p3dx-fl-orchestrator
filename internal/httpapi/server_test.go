@@ -81,6 +81,7 @@ func newTestServer(t *testing.T, key string) *Server {
 		KeycloakBaseURL: kc.URL, KeycloakRealm: realm,
 		InternalServiceKey: key, FlotillaVMClientID: "flotilla-vm",
 		KeycloakClientID: "p3dx-fl-orchestrator", GatewayRESTPort: 12345,
+		CORSRaw:     "http://ui",
 		ServiceRoot: t.TempDir(), FLOutputStateDir: t.TempDir(),
 		GatewayCAKeyPath: filepath.Join(caDir, "ca.key"), GatewayCACertPath: filepath.Join(caDir, "ca.pem"),
 		GatewayCertRecordsDir: filepath.Join(caDir, "certs"),
@@ -358,6 +359,39 @@ func TestCollectFLOutputRoute(t *testing.T) {
 	}
 	if rec.Header().Get("Access-Control-Allow-Origin") != "http://ui" {
 		t.Fatalf("CORS header = %q", rec.Header().Get("Access-Control-Allow-Origin"))
+	}
+}
+
+// Only the websites in CORS_ORIGINS may call the service from a browser.
+func TestCORSOrigins(t *testing.T) {
+	for _, c := range []struct{ list, origin, want string }{
+		{"http://ui", "http://ui", "http://ui"},
+		{" https://P3DX.example/ , http://ui", "https://p3dx.example", "https://p3dx.example"},
+		{"http://ui", "https://evil.example", ""},
+		{"https://p3dx.example", "https://p3dx.example.evil.example", ""},
+		{"https://p3dx.example", "https://p3dx.exampl", ""},
+		{"https://p3dx.example", "http://p3dx.example", ""},
+		{"http://ui", "null", ""},
+		{"http://ui,", "", ""},
+		{"", "http://ui", ""},
+		{"*", "http://ui", ""},
+	} {
+		s := newTestServer(t, internalKey)
+		s.cfg.CORSRaw = c.list
+		h := s.Handler()
+		for _, method := range []string{http.MethodOptions, http.MethodGet} {
+			hdr := map[string]string{}
+			if c.origin != "" {
+				hdr["Origin"] = c.origin
+			}
+			rec, _ := do(t, h, method, "/p3dx/gateway-ca-cert", hdr, nil)
+			if got := rec.Header().Get("Access-Control-Allow-Origin"); got != c.want {
+				t.Errorf("list %q, %s from %q: allowed %q, want %q", c.list, method, c.origin, got, c.want)
+			}
+			if got := rec.Header().Get("Access-Control-Allow-Headers"); (got != "") != (c.want != "") {
+				t.Errorf("list %q, %s from %q: allowed headers %q", c.list, method, c.origin, got)
+			}
+		}
 	}
 }
 
