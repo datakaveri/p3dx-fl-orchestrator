@@ -30,6 +30,9 @@ func (r *Runner) sendFinal(id string) {
 		return
 	}
 	report := govjob.Report{Status: job.Result, Message: job.Message}
+	if job.Result == fljob.ResultCancelled {
+		report.Status = govjob.Failed // gov_layer has no cancelled jobs; the message says why
+	}
 	if job.Output != nil {
 		report.Output = job.Output
 	}

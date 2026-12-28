@@ -360,7 +360,7 @@ func TestQueueWithdrawnDuringVMCreation(t *testing.T) {
 	}
 	close(held)
 	final := w.finished(job)
-	if final.Status != "cancelled" || !strings.Contains(final.Message, "withdrawn") {
+	if final.Status != "failed" || !strings.Contains(final.Message, "withdrawn") {
 		t.Fatalf("%+v", final)
 	}
 	if w.gw.get().execs != 0 || len(w.infra.vms()) != 0 || w.infra.count("destroy:") != 3 {
@@ -378,7 +378,7 @@ func TestQueueWithdrawnDuringTraining(t *testing.T) {
 	w.wait("training", func() bool { return w.gw.get().execs == 1 })
 	w.gov.set(func(g *fakeGov) { g.stop[job] = true })
 	final := w.finished(job)
-	if final.Status != "cancelled" {
+	if final.Status != "failed" {
 		t.Fatalf("%+v", final)
 	}
 	w.wait("execute_command to be cancelled", func() bool { return w.gw.get().stopped == 1 })
@@ -590,7 +590,7 @@ func TestQueueDuplicateMessageAndSecondJob(t *testing.T) {
 	}
 	w.send(contractSpec{job: second, contract: "c-dup"})
 	final := w.finished(second)
-	if final.Status != "cancelled" || final.Message != "A session for this contract is already running." {
+	if final.Status != "failed" || final.Message != "A session for this contract is already running." {
 		t.Fatalf("%+v", final)
 	}
 	if !w.event(second, "carol", "user", "Starting", "error", "already running") {
@@ -931,7 +931,7 @@ func TestQueueBadMessages(t *testing.T) {
 	// A readable message about an impossible contract is answered, not requeued.
 	separate := func(c map[string]any) {
 		parties := c["parties"].(map[string]any)
-		parties["infra_provider"] = []any{j{"userId": "uid-host", "name": "host", "forProvider": "uid-alice"}}
+		parties["infra_provider"] = []any{j{"userId": "uid-host", "name": "host", "config": j{"forProvider": "uid-alice"}}}
 	}
 	for id, c := range map[string]struct {
 		spec contractSpec

@@ -23,7 +23,6 @@ const (
 	Running   = "running"
 	Completed = "completed"
 	Failed    = "failed"
-	Cancelled = "cancelled"
 )
 
 // What gov_layer can say about a job.

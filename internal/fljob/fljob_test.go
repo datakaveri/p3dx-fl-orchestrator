@@ -113,7 +113,7 @@ func TestParseImpossibleContracts(t *testing.T) {
 		"machine by someone else": {func(_, p map[string]any) {
 			machine(p, 1)["userId"], machine(p, 1)["name"] = "u-host", "host"
 		}, "their own machine"},
-		"machine for someone else": {func(_, p map[string]any) { machine(p, 0)["forProvider"] = bob }, "their own machine"},
+		"machine for someone else": {func(_, p map[string]any) { machine(p, 0)["config"].(map[string]any)["forProvider"] = bob }, "their own machine"},
 		"a provider without a machine": {func(_, p map[string]any) {
 			p["infra_provider"] = p["infra_provider"].([]any)[:1]
 		}, "for bob"},
@@ -143,12 +143,12 @@ func TestParseUnreadable(t *testing.T) {
 		"junk":           {"{", ""},
 		"no contract":    {`{"other":1}`, ""},
 		"no job id":      {`{"contract":{"contractId":"c"}}`, ""},
-		"odd job id":     {`{"contract":{"jobId":"job-../x","contractId":"c"}}`, ""},
-		"dotted job id":  {`{"contract":{"jobId":"job-1.2","contractId":"c"}}`, ""},
-		"no contract id": {`{"contract":{"jobId":"job-1-a"}}`, ""},
-		"other id":       {`{"contract":{"jobId":"job-1-a","contractId":"c"}}`, "job-1-b"},
-		"bad date":       {`{"contract":{"jobId":"job-1-a","contractId":"c","validity":{"validUntil":"soon"}}}`, ""},
-		"bad parties":    {`{"contract":{"jobId":"job-1-a","contractId":"c","parties":{"provider":5}}}`, ""},
+		"odd job id":     {`{"jobId":"job-../x","contract":{"contractId":"c"}}`, ""},
+		"dotted job id":  {`{"jobId":"job-1.2","contract":{"contractId":"c"}}`, ""},
+		"no contract id": {`{"jobId":"job-1-a","contract":{}}`, ""},
+		"other id":       {`{"jobId":"job-1-a","contract":{"contractId":"c"}}`, "job-1-b"},
+		"bad date":       {`{"jobId":"job-1-a","contract":{"contractId":"c","validity":{"validUntil":"soon"}}}`, ""},
+		"bad parties":    {`{"jobId":"job-1-a","contract":{"contractId":"c","parties":{"provider":5}}}`, ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := Parse([]byte(c.body), c.id, now); !errors.Is(err, ErrUnreadable) {

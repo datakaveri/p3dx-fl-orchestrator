@@ -818,18 +818,18 @@ func (w *world) message(c contractSpec) []byte {
 	signature := j{"value": "c2ln", "algorithm": "RSA-SHA256"}
 	var providers, machines []any
 	for _, p := range c.providers {
-		providers = append(providers, j{"userId": userID(p), "name": p, "catId": "d-" + p, "datasetName": "d",
-			"datasetVisibility": "PRIVATE", "signature": signature})
-		machines = append(machines, j{"userId": userID(p), "name": p, "forProvider": userID(p),
-			"instance_size": "Standard_B2s_v2", "signature": signature})
+		providers = append(providers, j{"userId": userID(p), "name": p, "signature": signature,
+			"config": j{"catId": "d-" + p, "datasetName": "d", "datasetVisibility": "PRIVATE"}})
+		machines = append(machines, j{"userId": userID(p), "name": p, "signature": signature,
+			"config": j{"forProvider": userID(p), "instance_size": "Standard_B2s_v2"}})
 	}
 	contract := map[string]any{
-		"contractId": c.contract, "jobId": c.job, "technique": "FL", "purpose": "test", "contractHash": "sha256:ab",
+		"contractId": c.contract, "technique": "FL", "purpose": "test", "contractHash": "sha256:ab",
 		"validity": j{"createdAt": time.Now().UTC().Format(time.RFC3339),
 			"validUntil": time.Now().Add(c.validFor).UTC().Format(time.RFC3339Nano)},
 		"parties": map[string]any{
-			"consumer": j{"userId": userID(c.consumer), "name": c.consumer, "resultUrl": "u", "signature": signature,
-				"config": j{"numRounds": 3, "localEpochs": 1, "learningRate": 0.01, "batchSize": 16}},
+			"consumer": j{"userId": userID(c.consumer), "name": c.consumer, "signature": signature,
+				"config": j{"resultUrl": "u", "numRounds": 3, "localEpochs": 1, "learningRate": 0.01, "batchSize": 16}},
 			"provider": providers, "infra_provider": machines,
 		},
 	}
@@ -837,7 +837,7 @@ func (w *world) message(c contractSpec) []byte {
 		c.change(contract)
 	}
 	must(os.WriteFile(filepath.Join(w.vms, "checkpoints", "model_"+c.job+"_round_3.pt"), []byte("MODEL-"+c.job), 0o644))
-	b, err := json.Marshal(j{"contract": contract})
+	b, err := json.Marshal(j{"jobId": c.job, "contract": contract})
 	must(err)
 	return b
 }

@@ -29,9 +29,9 @@ var (
 
 // Roles of the contract's parties.
 type message struct {
+	JobID    string `json:"jobId"`
 	Contract *struct {
 		ContractID   string `json:"contractId"`
-		JobID        string `json:"jobId"`
 		ContractHash string `json:"contractHash"`
 		Technique    string `json:"technique"`
 		Purpose      string `json:"purpose"`
@@ -46,13 +46,12 @@ type message struct {
 	} `json:"contract"`
 }
 
-// party is one entry of the contract's JSON: its settings are fields of the
-// entry, except the job's settings, which are the consumer's "config".
+// party is one entry of the contract's JSON. Its settings are in config; the
+// consumer's also has the settings of the job.
 type party struct {
-	UserID      string         `json:"userId"`
-	Name        string         `json:"name"`
-	ForProvider string         `json:"forProvider"`
-	Config      map[string]any `json:"config"`
+	UserID string         `json:"userId"`
+	Name   string         `json:"name"`
+	Config map[string]any `json:"config"`
 }
 
 // partyList reads a role: gov_layer writes the consumer as one object and
@@ -83,15 +82,15 @@ func Parse(body []byte, messageID string, now time.Time) (*Job, error) {
 	switch {
 	case c == nil:
 		return nil, fmt.Errorf("%w: no contract", ErrUnreadable)
-	case !jobIDRe.MatchString(c.JobID):
+	case !jobIDRe.MatchString(m.JobID):
 		return nil, fmt.Errorf("%w: no usable jobId", ErrUnreadable)
-	case messageID != "" && messageID != c.JobID:
-		return nil, fmt.Errorf("%w: the message id is not the jobId %s", ErrUnreadable, c.JobID)
+	case messageID != "" && messageID != m.JobID:
+		return nil, fmt.Errorf("%w: the message id is not the jobId %s", ErrUnreadable, m.JobID)
 	case !idRe.MatchString(c.ContractID):
-		return nil, fmt.Errorf("%w: job %s has no usable contractId", ErrUnreadable, c.JobID)
+		return nil, fmt.Errorf("%w: job %s has no usable contractId", ErrUnreadable, m.JobID)
 	}
 	j := &Job{
-		JobID: c.JobID, ContractID: c.ContractID, ContractHash: c.ContractHash, Purpose: c.Purpose,
+		JobID: m.JobID, ContractID: c.ContractID, ContractHash: c.ContractHash, Purpose: c.Purpose,
 		ValidUntil: c.Validity.ValidUntil, ReceivedAt: now.UTC(),
 	}
 	problem := func(format string, args ...any) {
@@ -140,7 +139,7 @@ func Parse(body []byte, messageID string, now time.Time) (*Job, error) {
 	ownMachine := map[string]bool{}
 	separate := ""
 	for _, p := range c.Parties.InfraProvider {
-		if !seen[p.UserID] || (p.ForProvider != "" && p.ForProvider != p.UserID) {
+		if v := p.Config["forProvider"]; !seen[p.UserID] || (v != nil && v != "" && v != p.UserID) {
 			separate = p.Name
 			continue
 		}
