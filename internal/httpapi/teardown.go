@@ -4,8 +4,11 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"slices"
 	"strings"
 
+	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/fljob"
+	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/provisioning"
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/teardown"
 )
 
@@ -30,6 +33,19 @@ func (s *Server) teardownAllowed(w http.ResponseWriter, r *http.Request, submiss
 	return true
 }
 
+// sessionRunning reports whether id leads to the VMs of a queued session that
+// has not ended. It compares VM names, not ids: a teardown finds its VMs by
+// name, and a made-up id can shorten to the name of a running session.
+func (s *Server) sessionRunning(id string) bool {
+	if s.jobs == nil {
+		return false
+	}
+	name := provisioning.VMName(id, "", "")
+	return slices.ContainsFunc(s.jobs.All(), func(job fljob.Job) bool {
+		return !job.Ended() && provisioning.VMName(job.JobID, "", "") == name
+	})
+}
+
 // POST /p3dx/vm-provisioning/teardown {submissionId} — (re)start deleting a
 // session's VMs; parts that need a token or failed are retried. 202 with
 // the teardown record.
@@ -46,12 +62,10 @@ func (s *Server) postTeardown(w http.ResponseWriter, r *http.Request) {
 	}
 	// A queued session deletes its own VMs when it ends; nobody pulls them
 	// away from under it.
-	if s.jobs != nil {
-		if job, ok := s.jobs.Get(id); ok && !job.Ended() {
-			writeJSON(w, http.StatusConflict, j{"status": "FAILED", "error": "SESSION_RUNNING",
-				"message": "This session is still running. Its machines are deleted by themselves when it ends."})
-			return
-		}
+	if s.sessionRunning(id) {
+		writeJSON(w, http.StatusConflict, j{"status": "FAILED", "error": "SESSION_RUNNING",
+			"message": "This session is still running. Its machines are deleted by themselves when it ends."})
+		return
 	}
 	rec, err := s.teardown.Start(id)
 	if err != nil {

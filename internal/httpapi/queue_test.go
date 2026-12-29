@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/golang-jwt/jwt/v5"
 
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/floutput"
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/flqueue"
@@ -60,6 +61,18 @@ func TestQueueFullSession(t *testing.T) {
 	code, out, _ := w.request("carol", "POST", "/p3dx/vm-provisioning/teardown", j{"submissionId": job})
 	if code != http.StatusConflict || out["error"] != "SESSION_RUNNING" {
 		t.Fatalf("teardown of a running session: %d %v", code, out)
+	}
+	// Nor under another id that leads to the same VM name.
+	operator := mint(t, jwt.MapClaims{"preferred_username": "op", "realm_access": map[string]any{"roles": []any{"fl-orchestrator"}}})
+	for _, id := range []string{"1aaaaaaaaa", "gov-1AAAAAAAAA", "job-9-1aaaaaaaaa"} {
+		req, _ := http.NewRequest("POST", w.front.URL+"/p3dx/vm-provisioning/teardown", strings.NewReader(`{"submissionId":"`+id+`"}`))
+		req.Header.Set("Authorization", "Bearer "+operator)
+		resp, err := http.DefaultClient.Do(req)
+		must(err)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusConflict {
+			t.Fatalf("teardown of %s, which has a running session's VM name: %d", id, resp.StatusCode)
+		}
 	}
 	close(hold)
 
