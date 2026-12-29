@@ -5,18 +5,19 @@
 //
 // The CA has its own RSA key; gov_layer's governance key is only for contract
 // signing now. The key and its self-signed certificate are generated on first
-// start and persisted. If the key is ever replaced, the old certificate no
-// longer matches and is regenerated.
+// start and kept in the database, never to be replaced: clients pin the
+// certificate.
 //
 // A certificate is only issued for a contract gov_layer vouches for (see
-// govclient.GatewayAuthorization). It names the gateway's IP, carries the
+// fljob.Store.GatewayAuthorization). It names the gateway's IP, carries the
 // contract id as a URI SAN, and expires with the contract, so a client that
 // trusts this CA knows the gateway it reached belongs to a live, fully signed
-// FL contract. Every issued certificate is recorded under RecordsDir before
-// it is handed out.
+// FL contract. Every issued certificate is recorded in the database before it
+// is handed out.
 package gatewayca
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -27,17 +28,13 @@ import (
 	"crypto/x509/pkix"
 	"encoding/asn1"
 	"encoding/hex"
-	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"io/fs"
 	"log"
 	"math/big"
 	"net"
 	"net/url"
-	"os"
-	"path/filepath"
 	"time"
 )
 
@@ -58,16 +55,14 @@ type Party struct {
 	Name string `json:"name"`
 }
 
-// Authorization is the contract a gateway certificate is issued for, as
-// gov_layer confirmed it: final, FL, signed by every data provider, not
-// expired (govclient.GatewayAuthorization).
+// Authorization is the contract a gateway certificate is issued for, as the
+// job gov_layer queued names it: final, FL, signed by every data provider, not
+// expired (fljob.Store.GatewayAuthorization).
 type Authorization struct {
-	ContractID   string
-	ProjectID    string
-	JobID        string
-	SubmissionID string
-	ValidUntil   time.Time
-	Parties      []Party
+	ContractID string
+	JobID      string
+	ValidUntil time.Time
+	Parties    []Party
 }
 
 // Issued is one issued gateway certificate.
@@ -78,11 +73,9 @@ type Issued struct {
 	NotAfter          time.Time
 }
 
-// Record is one issued certificate on disk (<RecordsDir>/<serial>.json).
+// Record is one issued certificate as recorded.
 type Record struct {
 	Serial            string    `json:"serial"`
-	SubmissionID      string    `json:"submission_id"`
-	ProjectID         string    `json:"project_id"`
 	ContractID        string    `json:"contract_id"`
 	JobID             string    `json:"job_id"`
 	ServerIP          string    `json:"server_ip"`
@@ -91,28 +84,87 @@ type Record struct {
 	IssuedAt          time.Time `json:"issued_at"`
 }
 
-// CA signs gateway certificates.
-type CA struct {
-	key        *rsa.PrivateKey
-	cert       *x509.Certificate
-	certPEM    []byte
-	recordsDir string
+// Database keeps the CA's key and the record of what it issued.
+type Database interface {
+	// ServiceKey returns a nil key when there is none by that name.
+	ServiceKey(ctx context.Context, name string) (key, certificate []byte, err error)
+	// AddServiceKey stores a key unless one by that name is there already.
+	AddServiceKey(ctx context.Context, name string, key, certificate []byte) error
+	RecordCertificate(ctx context.Context, r Record) error
 }
 
-// LoadOrCreate loads the CA key at keyPath (PKCS#8 PEM, generated with 0600
-// when missing) and its certificate at certPath (regenerated when missing,
-// unparseable or issued for a different key). Issued certificates are
-// recorded under recordsDir (created when needed).
-func LoadOrCreate(keyPath, certPath, recordsDir string) (*CA, error) {
-	key, err := loadOrCreateKey(keyPath)
+// keyName is the CA's key in the database.
+const keyName = "gateway-ca"
+
+// CA signs gateway certificates.
+type CA struct {
+	key     *rsa.PrivateKey
+	cert    *x509.Certificate
+	certPEM []byte
+	db      Database
+}
+
+// LoadOrCreate loads the CA key and certificate from db, generating them on
+// first start. A stored key or certificate that cannot be used is an error:
+// it is never replaced.
+func LoadOrCreate(ctx context.Context, db Database) (*CA, error) {
+	keyPEM, certPEM, err := db.ServiceKey(ctx, keyName)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("read gateway CA key: %w", err)
 	}
-	cert, certPEM, err := loadOrCreateCert(certPath, key)
+	if keyPEM == nil {
+		if keyPEM, certPEM, err = generate(); err != nil {
+			return nil, err
+		}
+		if err := db.AddServiceKey(ctx, keyName, keyPEM, certPEM); err != nil {
+			return nil, fmt.Errorf("save gateway CA key: %w", err)
+		}
+		// Read back: what is stored is what is used.
+		if keyPEM, certPEM, err = db.ServiceKey(ctx, keyName); err != nil || keyPEM == nil {
+			return nil, fmt.Errorf("read gateway CA key back: %w", err)
+		}
+	}
+	block, _ := pem.Decode(keyPEM)
+	if block == nil {
+		return nil, errors.New("the stored gateway CA key is not valid PEM")
+	}
+	parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("parse the stored gateway CA key: %w", err)
 	}
-	return &CA{key: key, cert: cert, certPEM: certPEM, recordsDir: recordsDir}, nil
+	key, ok := parsed.(*rsa.PrivateKey)
+	if !ok {
+		return nil, errors.New("the stored gateway CA key is not an RSA key")
+	}
+	block, _ = pem.Decode(certPEM)
+	if block == nil || block.Type != "CERTIFICATE" {
+		return nil, errors.New("the stored gateway CA certificate is not valid PEM")
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("parse the stored gateway CA certificate: %w", err)
+	}
+	if !key.PublicKey.Equal(cert.PublicKey) {
+		return nil, errors.New("the stored gateway CA certificate does not match its key")
+	}
+	return &CA{key: key, cert: cert, certPEM: pem.EncodeToMemory(block), db: db}, nil
+}
+
+// generate makes a CA key and its certificate, both PEM.
+func generate() (keyPEM, certPEM []byte, err error) {
+	priv, err := rsa.GenerateKey(rand.Reader, caKeyBits)
+	if err != nil {
+		return nil, nil, fmt.Errorf("generate gateway CA key: %w", err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		return nil, nil, err
+	}
+	if _, certPEM, err = newCACert(priv, time.Now()); err != nil {
+		return nil, nil, err
+	}
+	log.Printf("[GATEWAY-CA] Generated a new CA key")
+	return pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), certPEM, nil
 }
 
 // CAPEM is the CA certificate, PEM.
@@ -120,74 +172,6 @@ func (ca *CA) CAPEM() []byte { return ca.certPEM }
 
 // Certificate is the CA certificate.
 func (ca *CA) Certificate() *x509.Certificate { return ca.cert }
-
-func loadOrCreateKey(path string) (*rsa.PrivateKey, error) {
-	data, err := os.ReadFile(path)
-	switch {
-	case err == nil:
-		block, _ := pem.Decode(data)
-		if block == nil {
-			return nil, fmt.Errorf("gateway CA key %s is not valid PEM", path)
-		}
-		parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes)
-		if err != nil {
-			return nil, fmt.Errorf("parse gateway CA key %s: %w", path, err)
-		}
-		priv, ok := parsed.(*rsa.PrivateKey)
-		if !ok {
-			return nil, fmt.Errorf("gateway CA key %s is not an RSA key", path)
-		}
-		return priv, nil
-	case errors.Is(err, fs.ErrNotExist):
-		priv, err := rsa.GenerateKey(rand.Reader, caKeyBits)
-		if err != nil {
-			return nil, fmt.Errorf("generate gateway CA key: %w", err)
-		}
-		der, err := x509.MarshalPKCS8PrivateKey(priv)
-		if err != nil {
-			return nil, err
-		}
-		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-			return nil, fmt.Errorf("create gateway CA key dir: %w", err)
-		}
-		if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0o600); err != nil {
-			return nil, fmt.Errorf("write gateway CA key %s: %w", path, err)
-		}
-		log.Printf("[GATEWAY-CA] Generated a new CA key at %s", path)
-		return priv, nil
-	default:
-		return nil, fmt.Errorf("read gateway CA key %s: %w", path, err)
-	}
-}
-
-func loadOrCreateCert(path string, key *rsa.PrivateKey) (*x509.Certificate, []byte, error) {
-	data, err := os.ReadFile(path)
-	switch {
-	case err == nil:
-		if block, _ := pem.Decode(data); block != nil && block.Type == "CERTIFICATE" {
-			cert, perr := x509.ParseCertificate(block.Bytes)
-			if perr == nil && key.PublicKey.Equal(cert.PublicKey) {
-				return cert, pem.EncodeToMemory(block), nil
-			}
-		}
-		log.Printf("[WARN] Gateway CA certificate %s does not match the CA key; regenerating it", path)
-	case errors.Is(err, fs.ErrNotExist):
-	default:
-		return nil, nil, fmt.Errorf("read gateway CA certificate %s: %w", path, err)
-	}
-
-	cert, certPEM, err := newCACert(key, time.Now())
-	if err != nil {
-		return nil, nil, err
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return nil, nil, fmt.Errorf("create gateway CA certificate dir: %w", err)
-	}
-	if err := os.WriteFile(path, certPEM, 0o644); err != nil {
-		return nil, nil, fmt.Errorf("write gateway CA certificate %s: %w", path, err)
-	}
-	return cert, certPEM, nil
-}
 
 // newCACert builds the self-signed CA certificate for key. It may only sign
 // leaf certificates (MaxPathLen 0).
@@ -258,6 +242,9 @@ func ContractURI(contractID string) *url.URL {
 	return &url.URL{Scheme: "urn", Opaque: "p3dx:fl:contract:" + contractID}
 }
 
+// ErrNotRecorded: the database did not take a certificate, so it is not used.
+var ErrNotRecorded = errors.New("record issued certificate")
+
 // Issue signs a gateway server certificate for csrPEM's key, valid at ip,
 // for contract a, from now until a.ValidUntil, and records it. A
 // certificate that could not be recorded is not returned.
@@ -282,7 +269,7 @@ func (ca *CA) Issue(csrPEM string, ip net.IP, a Authorization, now time.Time) (*
 	}
 	tmpl := &x509.Certificate{
 		SerialNumber:          serial,
-		Subject:               pkix.Name{CommonName: "flotilla-gateway-" + a.ProjectID},
+		Subject:               pkix.Name{CommonName: "flotilla-gateway-" + a.ContractID},
 		IPAddresses:           []net.IP{ip},
 		URIs:                  []*url.URL{ContractURI(a.ContractID)},
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
@@ -309,30 +296,16 @@ func (ca *CA) Issue(csrPEM string, ip net.IP, a Authorization, now time.Time) (*
 	}
 	// Record before returning: a certificate that isn't on record is never
 	// handed out.
-	if err := ca.record(Record{
-		Serial: out.Serial, SubmissionID: a.SubmissionID, ProjectID: a.ProjectID,
+	if err := ca.db.RecordCertificate(context.Background(), Record{
+		Serial:     out.Serial,
 		ContractID: a.ContractID, JobID: a.JobID, ServerIP: ip.String(),
 		FingerprintSHA256: out.FingerprintSHA256, NotAfter: cert.NotAfter.UTC(), IssuedAt: now.UTC(),
 	}); err != nil {
-		return nil, fmt.Errorf("record issued certificate: %w", err)
+		return nil, fmt.Errorf("%w: %w", ErrNotRecorded, err)
 	}
-	log.Printf("[GATEWAY-CERTS] Issued serial %s for project %s (contract %s) at %s, expires %s",
-		out.Serial, a.ProjectID, a.ContractID, ip, cert.NotAfter.UTC().Format(time.RFC3339))
+	log.Printf("[GATEWAY-CERTS] Issued serial %s for job %s (contract %s) at %s, expires %s",
+		out.Serial, a.JobID, a.ContractID, ip, cert.NotAfter.UTC().Format(time.RFC3339))
 	return out, nil
-}
-
-func (ca *CA) record(r Record) error {
-	if ca.recordsDir == "" {
-		return errors.New("no records directory configured")
-	}
-	if err := os.MkdirAll(ca.recordsDir, 0o700); err != nil {
-		return err
-	}
-	b, err := json.MarshalIndent(r, "", "  ")
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(filepath.Join(ca.recordsDir, r.Serial+".json"), b, 0o600)
 }
 
 // randomSerial returns a random positive 128-bit certificate serial number.

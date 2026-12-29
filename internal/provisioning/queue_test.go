@@ -11,12 +11,9 @@ import (
 )
 
 func TestJobVMNameUsesTheEndOfTheID(t *testing.T) {
-	a, b := VMName("job-1760000000000-abc123def", "", "x"), VMName("job-1760000000001-abc123xyz", "", "x")
+	a, b := VMName("job-1760000000000-abc123def"), VMName("job-1760000000001-abc123xyz")
 	if a != "p3dx-fl-0abc123def" || b != "p3dx-fl-1abc123xyz" {
 		t.Fatalf("names = %q %q", a, b)
-	}
-	if got := VMName("gov-1a2b3c4d-5e6f-7a8b", "", "x"); got != "p3dx-fl-1a2b3c4d5e" {
-		t.Fatalf("other ids changed: %q", got)
 	}
 }
 
@@ -27,7 +24,7 @@ func TestRunReturnsErrorsQuietlyAndUsesTheGroup(t *testing.T) {
 	p, token := newRun(t, infra)
 	var jobs []string
 	err := p.RunAutoProvision(RunAutoProvisionInput{Token: token, Username: "alice", Role: "user",
-		SubmissionID: "job-1-a", Group: "contract-7", RunKey: "rk", Quiet: true, Ctx: context.Background(),
+		JobID: "job-1-a", Group: "contract-7", RunKey: "rk", Ctx: context.Background(),
 		OnJob: func(id string) { jobs = append(jobs, id) }})
 	if !errors.Is(err, error(boom)) {
 		t.Fatalf("err = %v", err)
@@ -46,7 +43,7 @@ func TestRunSkipsGatewayStepsOnceAborted(t *testing.T) {
 	p, token := newRun(t, infra)
 	p.flow.Abort("job-1-a")
 	err := p.RunAutoProvision(RunAutoProvisionInput{Token: token, Username: "alice", Role: "user",
-		SubmissionID: "job-1-a", RunKey: "rk", Quiet: true})
+		JobID: "job-1-a", RunKey: "rk"})
 	if !errors.Is(err, flauto.ErrAborted) {
 		t.Fatalf("err = %v", err)
 	}

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -320,9 +319,13 @@ func (r *Runner) clearLeftovers(ctx context.Context, s *session) error {
 		return parts
 	}
 	earlier := map[string]bool{}
-	for _, rec := range r.o.Teardown.Unfinished() {
+	unfinished, err := r.o.Teardown.Unfinished(ctx)
+	if err != nil {
+		return context.Cause(ctx)
+	}
+	for _, rec := range unfinished {
 		if len(inTheWay(rec)) > 0 {
-			earlier[rec.SubmissionID] = true
+			earlier[rec.JobID] = true
 		}
 	}
 	for _, j := range r.o.Jobs.All() {
@@ -419,15 +422,14 @@ func (r *Runner) clearLeftovers(ctx context.Context, s *session) error {
 
 // createMachines creates the server VM and every client VM at the same time.
 func (r *Runner) createMachines(ctx context.Context, s *session) error {
-	unsaved := &failure{stepStarting, "The session could not be saved, so it was not started. Please try again."}
 	// Saved before anything exists, so that a restart deletes it.
 	job, err := r.o.Jobs.Update(s.id, func(j *fljob.Job) { j.Started, j.CleanupPending = true, true })
-	if err != nil {
-		return unsaved
+	if err := r.saved(ctx, s.id, err); err != nil {
+		return err
 	}
 	r.progress(s.id, settingUp)
 	r.o.Flow.PrepareOwnerRun(s.id)
-	for _, run := range r.o.Runs.SubmissionRuns(s.id) {
+	for _, run := range r.o.Runs.JobRuns(s.id) {
 		r.o.Flow.RegisterProviderToken(s.id, run.Token)
 	}
 
@@ -437,11 +439,12 @@ func (r *Runner) createMachines(ctx context.Context, s *session) error {
 	}}
 	for _, p := range job.Providers {
 		secret, hash := gwtoken.NewVMSecret()
-		if _, err := r.o.Jobs.Update(s.id, func(j *fljob.Job) { j.Provider(p.UserID).CredentialHash = hash }); err != nil {
-			return unsaved
+		_, err := r.o.Jobs.Update(s.id, func(j *fljob.Job) { j.Provider(p.UserID).CredentialHash = hash })
+		if err := r.saved(ctx, s.id, err); err != nil {
+			return err
 		}
 		credential := s.id + "." + p.UserID
-		err := r.o.Creds.Put(vmcred.Credential{ID: credential, SubmissionID: s.id, ContractID: job.ContractID,
+		err = r.o.Creds.Put(vmcred.Credential{ID: credential, JobID: s.id, ContractID: job.ContractID,
 			Username: p.Name, UserID: p.UserID, ExpiresAt: job.ValidUntil.UTC().Format(time.RFC3339)}, []byte(secret))
 		if err == nil {
 			_, err = r.o.Creds.Claim(credential, p.Name, s.id)
@@ -462,7 +465,7 @@ func (r *Runner) createMachines(ctx context.Context, s *session) error {
 	}
 	results := make(chan made, len(machines))
 	for _, in := range machines {
-		in.SubmissionID, in.Group, in.Quiet, in.Ctx = s.id, job.ContractID, true, r.root
+		in.JobID, in.Group, in.Ctx = s.id, job.ContractID, r.root
 		in.OnJob = func(infraJob string) {
 			_, _ = r.o.Jobs.Update(s.id, func(j *fljob.Job) { j.InfraJobs = append(j.InfraJobs, infraJob) })
 		}
@@ -492,6 +495,20 @@ func (r *Runner) createMachines(ctx context.Context, s *session) error {
 		case <-ctx.Done():
 			return context.Cause(ctx)
 		}
+	}
+	return nil
+}
+
+// saved returns once the job is saved: err is how the first try went. It only
+// gives up when the session is stopped.
+func (r *Runner) saved(ctx context.Context, id string, err error) error {
+	for err != nil {
+		select {
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		case <-time.After(r.Waits.SaveRetry):
+		}
+		err = r.o.Jobs.Save(id)
 	}
 	return nil
 }
@@ -542,27 +559,31 @@ func (r *Runner) train(ctx context.Context, s *session) error {
 }
 
 // saveResult brings the model and metrics off the server VM, trying three
-// times.
+// times. For the first OutputStore, a try that only the database refused is not
+// counted: once the session ends its VMs are deleted, and the model with them.
 func (r *Runner) saveResult(ctx context.Context, s *session) (*fljob.Output, error) {
 	r.progress(s.id, savingResult)
 	r.emitAll(s.id, stepOutput, "running", savingResult)
-	dir := filepath.Join(r.o.OutputDir, s.id)
 	var view *floutput.View
 	var err error
-	for attempt := 1; attempt <= 3 && view == nil; attempt++ {
-		if attempt > 1 {
+	storeUntil := time.Now().Add(r.Waits.OutputStore)
+	for tries, first := 0, true; tries < 3 && view == nil; first = false {
+		if !first {
 			select {
 			case <-ctx.Done():
 				return nil, context.Cause(ctx)
 			case <-time.After(r.Waits.OutputRetry):
 			}
 		}
-		view, err = r.saveOnce(ctx, s.id, dir)
+		view, err = r.saveOnce(ctx, s.id)
 		if ctx.Err() != nil {
 			return nil, context.Cause(ctx)
 		}
 		if err != nil {
-			log.Printf("[fl-run] %s: save the result (try %d of 3): %v", s.id, attempt, err)
+			if !errors.Is(err, floutput.ErrNotStored) || time.Now().After(storeUntil) {
+				tries++
+			}
+			log.Printf("[fl-run] %s: save the result (%d of 3 tries used): %v", s.id, tries, err)
 		}
 	}
 	if view == nil {
@@ -573,17 +594,18 @@ func (r *Runner) saveResult(ctx context.Context, s *session) (*fljob.Output, err
 		Accuracy: view.Final.Accuracy, Loss: view.Final.Loss}, nil
 }
 
-func (r *Runner) saveOnce(ctx context.Context, id, dir string) (*floutput.View, error) {
+func (r *Runner) saveOnce(ctx context.Context, id string) (*floutput.View, error) {
 	source, err := r.o.Flow.FetchOutput(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	summaryErr, err := floutput.Save(dir, source)
+	defer source.Close()
+	view, summaryErr, err := floutput.Save(ctx, r.o.Results, id, source)
 	if err != nil {
 		return nil, err
 	}
 	if summaryErr != nil {
 		log.Printf("[fl-run] %s: no model summary: %v", id, summaryErr)
 	}
-	return floutput.Load(dir, id)
+	return view, nil
 }

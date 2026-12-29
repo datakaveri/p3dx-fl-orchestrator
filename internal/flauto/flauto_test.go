@@ -20,7 +20,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/govclient"
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/vmsession"
 )
 
@@ -118,11 +117,11 @@ func staticToken(tok string) TokenFunc { return func() (string, error) { return 
 func TestClientCountOverTLSWithBearer(t *testing.T) {
 	g := newGateway(t)
 	m := NewManager(vmsession.NewStore(), staticToken("svc-token"), g.port)
-	if err := m.SetGatewayCA("sub-1", g.caPEM(), testPin); err != nil {
+	if err := m.SetGatewayCA("job-1", g.caPEM(), testPin); err != nil {
 		t.Fatal(err)
 	}
-	m.RegisterOwnerVM("sub-1", "127.0.0.1", "")
-	n, err := m.clientCount(m.getOrCreate("sub-1"), "127.0.0.1")
+	m.RegisterOwnerVM("job-1", "127.0.0.1", "")
+	n, err := m.clientCount(m.getOrCreate("job-1"), "127.0.0.1")
 	if err != nil {
 		t.Fatalf("clientCount: %v", err)
 	}
@@ -140,11 +139,11 @@ func TestClientCountRejectsUntrustedGateway(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			m := NewManager(vmsession.NewStore(), staticToken("svc-token"), g.port)
 			if ca != "" {
-				if err := m.SetGatewayCA("sub-1", ca, testPin); err != nil {
+				if err := m.SetGatewayCA("job-1", ca, testPin); err != nil {
 					t.Fatal(err)
 				}
 			}
-			_, err := m.clientCount(m.getOrCreate("sub-1"), "127.0.0.1")
+			_, err := m.clientCount(m.getOrCreate("job-1"), "127.0.0.1")
 			if err == nil {
 				t.Fatal("expected TLS verification failure")
 			}
@@ -161,8 +160,8 @@ func TestClientCountRejectsUntrustedGateway(t *testing.T) {
 func TestClientCountTokenError(t *testing.T) {
 	g := newGateway(t)
 	m := NewManager(vmsession.NewStore(), func() (string, error) { return "", errTest }, g.port)
-	_ = m.SetGatewayCA("sub-1", g.caPEM(), testPin)
-	if _, err := m.clientCount(m.getOrCreate("sub-1"), "127.0.0.1"); err != errTest {
+	_ = m.SetGatewayCA("job-1", g.caPEM(), testPin)
+	if _, err := m.clientCount(m.getOrCreate("job-1"), "127.0.0.1"); err != errTest {
 		t.Fatalf("want token error, got %v", err)
 	}
 	if len(g.auths) != 0 {
@@ -186,13 +185,14 @@ func TestSetGatewayCAInvalid(t *testing.T) {
 func TestStartSessionPostsExecuteCommand(t *testing.T) {
 	g := newGateway(t)
 	store := vmsession.NewStore()
-	runTok := store.CreateToken("owner", "user")
+	runTok := store.CreateRun(vmsession.RunInfo{Username: "owner", Role: "user"})
 	m := NewManager(store, staticToken("svc-token"), g.port)
-	m.SetFLConfigSource(&stubFLConfig{session: "sub/1", fl: &govclient.FLRunConfig{NumRounds: 3, LocalEpochs: 1, LearningRate: 0.001, BatchSize: 32}})
-	_ = m.SetGatewayCA("sub/1", g.caPEM(), testPin)
-	m.RegisterOwnerVM("sub/1", "127.0.0.1", runTok) // no expected count: no poller
-	s := m.getOrCreate("sub/1")
-	m.startSession("sub/1", s)
+	m.SetWatcher(newWatcher())
+	m.SetFLConfigSource(&stubFLConfig{job: "job/1", fl: &FLRunConfig{NumRounds: 3, LocalEpochs: 1, LearningRate: 0.001, BatchSize: 32}})
+	_ = m.SetGatewayCA("job/1", g.caPEM(), testPin)
+	m.RegisterOwnerVM("job/1", "127.0.0.1", runTok) // no expected count: no poller
+	s := m.getOrCreate("job/1")
+	m.startSession("job/1", s)
 	select {
 	case <-g.execDone:
 	case <-time.After(5 * time.Second):
@@ -203,7 +203,7 @@ func TestStartSessionPostsExecuteCommand(t *testing.T) {
 	if g.auths[len(g.auths)-1] != "Bearer svc-token" {
 		t.Fatalf("execute_command auth = %v", g.auths)
 	}
-	if g.execBody["session_id"] != "sub_1" {
+	if g.execBody["session_id"] != "job_1" {
 		t.Fatalf("session_id = %v", g.execBody["session_id"])
 	}
 	// The final "FL session done" event arrives asynchronously.
@@ -221,50 +221,55 @@ func TestStartSessionPostsExecuteCommand(t *testing.T) {
 }
 
 // testPin is the contract the tests' gateway certificates are issued for.
-var testPin = ContractPin{ProjectID: "proj-1", ContractID: "c-1"}
+var testPin = ContractPin{ContractID: "c-1"}
 
-// stubFLConfig serves the pinned project's contract: testPin's contract id
-// for submission "sub-1" (or session), unless contractID overrides it.
+// stubFLConfig serves the contract of job "job-1" (or job): testPin's contract
+// id, unless contractID overrides it.
 type stubFLConfig struct {
-	fl         *govclient.FLRunConfig
+	fl         *FLRunConfig
 	err        error
-	session    string
+	job        string
 	contractID string
 	ids        []string
 }
 
-func (s *stubFLConfig) ContractByProject(_ context.Context, id string) (*govclient.Contract, error) {
+func (s *stubFLConfig) JobContract(_ context.Context, id string) (*Contract, error) {
 	s.ids = append(s.ids, id)
 	if s.err != nil {
 		return nil, s.err
 	}
-	c := &govclient.Contract{ProjectID: id, ContractID: testPin.ContractID, FLConfig: s.fl}
+	job := s.job
+	if job == "" {
+		job = "job-1"
+	}
+	if id != job {
+		return nil, testErr("no active job " + id)
+	}
+	c := &Contract{ContractID: testPin.ContractID, FLConfig: s.fl}
 	if s.contractID != "" {
 		c.ContractID = s.contractID
-	}
-	c.SessionID = "sub-1"
-	if s.session != "" {
-		c.SessionID = s.session
 	}
 	return c, nil
 }
 
 // startWithFLConfig runs startSession against a stub gateway with src as the
 // contract's fl_config source, under the contract pin.
-func startWithFLConfig(t *testing.T, src FLConfigSource) (*gateway, *vmsession.Store, string) {
+func startWithFLConfig(t *testing.T, src FLConfigSource) (*gateway, *watcher, *vmsession.Store, string) {
 	return startPinned(t, src, testPin)
 }
 
-func startPinned(t *testing.T, src FLConfigSource, pin ContractPin) (*gateway, *vmsession.Store, string) {
+func startPinned(t *testing.T, src FLConfigSource, pin ContractPin) (*gateway, *watcher, *vmsession.Store, string) {
 	g := newGateway(t)
 	store := vmsession.NewStore()
-	runTok := store.CreateToken("owner", "user")
+	runTok := store.CreateRun(vmsession.RunInfo{Username: "owner", Role: "user"})
 	m := NewManager(store, staticToken("svc-token"), g.port)
+	w := newWatcher()
+	m.SetWatcher(w)
 	m.SetFLConfigSource(src)
-	_ = m.SetGatewayCA("sub-1", g.caPEM(), pin)
-	m.RegisterOwnerVM("sub-1", "127.0.0.1", runTok)
-	m.startSession("sub-1", m.getOrCreate("sub-1"))
-	return g, store, runTok
+	_ = m.SetGatewayCA("job-1", g.caPEM(), pin)
+	m.RegisterOwnerVM("job-1", "127.0.0.1", runTok)
+	m.startSession("job-1", m.getOrCreate("job-1"))
+	return g, w, store, runTok
 }
 
 func execConfig(t *testing.T, g *gateway) map[string]any {
@@ -279,11 +284,11 @@ func execConfig(t *testing.T, g *gateway) map[string]any {
 }
 
 func TestStartSessionUsesContractFLConfig(t *testing.T) {
-	src := &stubFLConfig{fl: &govclient.FLRunConfig{NumRounds: 3, LocalEpochs: 2, LearningRate: 0.001, BatchSize: 16}}
-	g, store, runTok := startWithFLConfig(t, src)
+	src := &stubFLConfig{fl: &FLRunConfig{NumRounds: 3, LocalEpochs: 2, LearningRate: 0.001, BatchSize: 16}}
+	g, _, store, runTok := startWithFLConfig(t, src)
 	cfg := execConfig(t, g)
-	if len(src.ids) != 1 || src.ids[0] != "proj-1" {
-		t.Fatalf("contract fetched for projects %v, want the pinned proj-1", src.ids)
+	if len(src.ids) != 1 || src.ids[0] != "job-1" {
+		t.Fatalf("contract read for jobs %v, want job-1", src.ids)
 	}
 	session := cfg["session_config"].(map[string]any)
 	bench := cfg["benchmark_config"].(map[string]any)
@@ -314,7 +319,7 @@ func TestStartSessionUsesContractFLConfig(t *testing.T) {
 }
 
 func TestStartSessionFLConfigErrorDoesNotStart(t *testing.T) {
-	ok := &govclient.FLRunConfig{NumRounds: 3, LocalEpochs: 2, LearningRate: 0.001, BatchSize: 16}
+	ok := &FLRunConfig{NumRounds: 3, LocalEpochs: 2, LearningRate: 0.001, BatchSize: 16}
 	for name, tc := range map[string]struct {
 		src FLConfigSource
 		pin ContractPin
@@ -322,25 +327,21 @@ func TestStartSessionFLConfigErrorDoesNotStart(t *testing.T) {
 		"no source":          {nil, testPin},
 		"no fl_config":       {&stubFLConfig{}, testPin},
 		"fetch error":        {&stubFLConfig{err: testErr("gov_layer contract returned 500")}, testPin},
-		"out of range":       {&stubFLConfig{fl: &govclient.FLRunConfig{NumRounds: 500, LocalEpochs: 2, LearningRate: 0.001, BatchSize: 16}}, testPin},
+		"out of range":       {&stubFLConfig{fl: &FLRunConfig{NumRounds: 500, LocalEpochs: 2, LearningRate: 0.001, BatchSize: 16}}, testPin},
 		"no pinned contract": {&stubFLConfig{fl: ok}, ContractPin{}},
 		"different contract": {&stubFLConfig{fl: ok, contractID: "c-restart"}, testPin},
-		"another submission": {&stubFLConfig{fl: ok, session: "sub-2"}, testPin},
+		"another job":        {&stubFLConfig{fl: ok, job: "job-2"}, testPin},
 	} {
 		t.Run(name, func(t *testing.T) {
-			g, store, runTok := startPinned(t, tc.src, tc.pin)
+			g, w, store, runTok := startPinned(t, tc.src, tc.pin)
+			if err := w.wait(t); err == nil {
+				t.Fatal("the watcher was not told why the session did not start")
+			}
 			snap, _ := store.Get(runTok)
-			var errEvent bool
 			for _, e := range snap.Events {
-				if e.Step == "FL session" && e.Status == "error" {
-					errEvent = true
-				}
 				if e.Step == "Starting FL session" && e.Status == "ok" {
 					t.Fatalf("session reported started: %+v", e)
 				}
-			}
-			if !errEvent {
-				t.Fatalf("no FL session error event: %+v", snap.Events)
 			}
 			// startSession returned without spawning the execute_command request.
 			time.Sleep(100 * time.Millisecond)
@@ -356,7 +357,7 @@ func TestStartSessionFLConfigErrorDoesNotStart(t *testing.T) {
 func TestWaitOwnerIP(t *testing.T) {
 	m := NewManager(vmsession.NewStore(), staticToken("x"), 1)
 	start := time.Now()
-	if _, _, err := m.WaitOwnerIP("sub-1", 50*time.Millisecond); err == nil {
+	if _, _, err := m.WaitOwnerIP("job-1", 50*time.Millisecond); err == nil {
 		t.Fatal("want timeout before owner registered")
 	}
 	if time.Since(start) > 2*time.Second {
@@ -364,47 +365,47 @@ func TestWaitOwnerIP(t *testing.T) {
 	}
 
 	ca := otherCAPEM(t)
-	if err := m.SetGatewayCA("sub-1", ca, testPin); err != nil {
+	if err := m.SetGatewayCA("job-1", ca, testPin); err != nil {
 		t.Fatal(err)
 	}
 	done := make(chan struct{})
 	var ip, gotCA string
 	var err error
 	go func() {
-		ip, gotCA, err = m.WaitOwnerIP("sub-1", 5*time.Second)
+		ip, gotCA, err = m.WaitOwnerIP("job-1", 5*time.Second)
 		close(done)
 	}()
-	m.RegisterOwnerVM("sub-1", "10.1.2.3", "")
-	m.RegisterOwnerVM("sub-1", "10.1.2.3", "") // second registration must not panic (double close)
+	m.RegisterOwnerVM("job-1", "10.1.2.3", "")
+	m.RegisterOwnerVM("job-1", "10.1.2.3", "") // second registration must not panic (double close)
 	<-done
 	if err != nil || ip != "10.1.2.3" || gotCA != ca {
 		t.Fatalf("WaitOwnerIP = %q, %q, %v", ip, gotCA, err)
 	}
-	// Other submissions are independent.
-	if _, _, err := m.WaitOwnerIP("sub-2", 10*time.Millisecond); err == nil {
-		t.Fatal("sub-2 should not be ready")
+	// Other jobs are independent.
+	if _, _, err := m.WaitOwnerIP("job-2", 10*time.Millisecond); err == nil {
+		t.Fatal("job-2 should not be ready")
 	}
 }
 
-func TestGetOrCreateIsPerSubmission(t *testing.T) {
+func TestGetOrCreateIsPerJob(t *testing.T) {
 	m := NewManager(vmsession.NewStore(), staticToken("x"), 1)
 	a := m.getOrCreate("a")
 	if m.getOrCreate("a") != a || m.getOrCreate("b") == a {
-		t.Fatal("getOrCreate not keyed by submission")
+		t.Fatal("getOrCreate not keyed by job")
 	}
 	if a.lastConnectedCount != -1 || a.tokens == nil || a.ownerReady == nil {
 		t.Fatalf("bad initial state: %+v", a)
 	}
 }
 
-// "Start Again" reuses the submission id: once a session is over, the next
-// run for it starts from a fresh state instead of the finished one.
+// Once a session is over, the next run for its job id starts from a fresh
+// state instead of the finished one.
 func TestFinishedSessionStartsFreshOnNextRun(t *testing.T) {
 	store := vmsession.NewStore()
 	m := NewManager(store, staticToken("x"), 1)
-	old := store.CreateRun(vmsession.RunInfo{Username: "op", Role: "user", SubmissionID: "sub-1"})
-	m.RegisterExpectedProviders("sub-1", 2)
-	s := m.getOrCreate("sub-1")
+	old := store.CreateRun(vmsession.RunInfo{Username: "op", Role: "user", JobID: "job-1"})
+	m.RegisterExpectedProviders("job-1", 2)
+	s := m.getOrCreate("job-1")
 	s.mu.Lock()
 	s.ownerIP, s.started, s.polling = "10.0.0.1", true, true
 	s.tokens[old] = struct{}{}
@@ -412,14 +413,14 @@ func TestFinishedSessionStartsFreshOnNextRun(t *testing.T) {
 	s.mu.Unlock()
 
 	// Still running: the same state is kept.
-	m.PrepareOwnerRun("sub-1")
-	if m.getOrCreate("sub-1") != s {
+	m.PrepareOwnerRun("job-1")
+	if m.getOrCreate("job-1") != s {
 		t.Fatal("a session still in progress must keep its state")
 	}
 
 	m.finish(s)
-	m.PrepareOwnerRun("sub-1")
-	fresh := m.getOrCreate("sub-1")
+	m.PrepareOwnerRun("job-1")
+	fresh := m.getOrCreate("job-1")
 	if fresh == s {
 		t.Fatal("a finished session's state must be replaced")
 	}
@@ -430,7 +431,7 @@ func TestFinishedSessionStartsFreshOnNextRun(t *testing.T) {
 		t.Fatalf("expected provider count = %d, want 2", fresh.expectedProviderCount)
 	}
 	// Client VMs wait for the NEW server VM, not the old gateway.
-	if ip, _, err := m.WaitOwnerIP("sub-1", 20*time.Millisecond); err == nil {
+	if ip, _, err := m.WaitOwnerIP("job-1", 20*time.Millisecond); err == nil {
 		t.Fatalf("WaitOwnerIP returned the old server VM %q", ip)
 	}
 	// The old run's panel no longer gets the new session's events.
@@ -439,7 +440,7 @@ func TestFinishedSessionStartsFreshOnNextRun(t *testing.T) {
 		t.Fatalf("old run got new events: %+v", snap.Events)
 	}
 	// lookup (output collection) now sees the live state.
-	if m.lookup("sub-1") != fresh {
+	if m.lookup("job-1") != fresh {
 		t.Fatal("lookup should return the live state")
 	}
 }

@@ -29,8 +29,8 @@ import (
 // Infra is the infra manager side of a run (*infraclient.Client).
 type Infra interface {
 	Health(ctx context.Context) (*infraclient.Health, error)
-	CreateDeployment(ctx context.Context, req infraclient.CreateRequest) (jobID string, alreadyRunning bool, err error)
-	Wait(ctx context.Context, jobID string, onEvent func(infraclient.Event)) (*infraclient.Job, error)
+	CreateDeployment(ctx context.Context, req infraclient.CreateRequest) (infraJobID string, alreadyRunning bool, err error)
+	Wait(ctx context.Context, infraJobID string, onEvent func(infraclient.Event)) (*infraclient.Job, error)
 }
 
 // Provisioner runs VM provisioning and reports progress through a
@@ -59,12 +59,6 @@ func New(cfg *config.Config, store *vmsession.Store, flow *flauto.Manager, creds
 	}
 }
 
-// IsProvisioning reports whether a run for this runKey is already in flight.
-func (p *Provisioner) IsProvisioning(runKey string) bool {
-	_, ok := p.activeRunKeys.Load(runKey)
-	return ok
-}
-
 // eventLogger appends a run's progress to the session store and logs it, so
 // a run can be traced without inspecting processes directly.
 type eventLogger struct {
@@ -87,33 +81,27 @@ type RunAutoProvisionInput struct {
 	Token        string
 	Username     string
 	Role         string // "user" | "data-provider"
-	VMName       string
 	RunKey       string // identifies this caller's own instance; guards against a duplicate spawn of the *same* run
-	SubmissionID string // ties this VM run to an FL submission, if any
+	JobID        string // ties this VM run to an FL job, if any
 	CredentialID string // data-provider: the claimed VM credential to deliver
 
 	// Group is what the infra manager files the VM and the provider's token
-	// under (default: SubmissionID).
+	// under (default: JobID).
 	Group string
-	// Quiet: the caller tells the panels about a failure itself.
-	Quiet bool
 	// OnJob is told the infra manager's job id, so the caller can wait for
 	// the VM creation even after this run is gone.
-	OnJob func(jobID string)
+	OnJob func(infraJobID string)
 	// Ctx bounds the infra manager calls (default: none).
 	Ctx context.Context
 }
 
 // RunAutoProvision creates one VM through the infra manager and runs the
 // gateway steps on it. Meant to be called in a goroutine — it blocks until
-// the run finishes or fails, emitting events throughout to p.store.
+// the run finishes or fails, emitting events throughout to p.store. Failures
+// are logged and returned: the caller tells the panels in plain words.
 func (p *Provisioner) RunAutoProvision(in RunAutoProvisionInput) error {
 	if _, loaded := p.activeRunKeys.LoadOrStore(in.RunKey, struct{}{}); loaded {
-		msg := "A provisioning run for you is already in progress — follow that one rather than starting a new one."
-		if !in.Quiet {
-			p.store.AppendEvent(in.Token, "Starting", "", "error", msg)
-		}
-		return errors.New(msg)
+		return errors.New("a provisioning run for this VM is already in progress")
 	}
 	defer p.activeRunKeys.Delete(in.RunKey)
 	// Whatever happens below, a VM credential claimed for this run never
@@ -122,27 +110,23 @@ func (p *Provisioner) RunAutoProvision(in RunAutoProvisionInput) error {
 		defer p.creds.Drop(in.CredentialID)
 	}
 
-	if in.Role == "data-provider" && in.SubmissionID != "" {
-		p.flow.RegisterProviderToken(in.SubmissionID, in.Token)
+	if in.Role == "data-provider" && in.JobID != "" {
+		p.flow.RegisterProviderToken(in.JobID, in.Token)
 	}
 
 	ev := &eventLogger{p: p, token: in.Token, username: in.Username}
 	fail := func(err error) error {
-		if in.Quiet {
-			log.Printf("[vm-auto-provision] %s: provisioning failed: %v", in.Username, err)
-		} else {
-			ev.emit("Provisioning failed", "", "error", err.Error())
-		}
+		log.Printf("[vm-auto-provision] %s: provisioning failed: %v", in.Username, err)
 		return err
 	}
 	ctx := in.Ctx
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	// The VM is named after the submission (see VMName); its other resources
-	// and state also carry the role and instance key so a submission's VMs
+	// The VM is named after the job (see VMName); its other resources
+	// and state also carry the role and instance key so a job's VMs
 	// never collide.
-	name := VMName(in.SubmissionID, in.VMName, in.Username)
+	name := VMName(in.JobID)
 
 	health, err := p.infra.Health(ctx)
 	if err != nil {
@@ -154,7 +138,10 @@ func (p *Provisioner) RunAutoProvision(in RunAutoProvisionInput) error {
 	}
 	ev.emit("Starting", "", "running", fmt.Sprintf(`Provisioning VM "%s" for %s (%s)%s.`, name, in.Username, in.Role, mode))
 
-	workDir, err := os.MkdirTemp("", "p3dx-vm-")
+	if err := os.MkdirAll(p.cfg.TempDir(), 0o700); err != nil {
+		return fail(err)
+	}
+	workDir, err := os.MkdirTemp(p.cfg.TempDir(), "p3dx-vm-")
 	if err != nil {
 		return fail(err)
 	}
@@ -180,24 +167,23 @@ func (p *Provisioner) RunAutoProvision(in RunAutoProvisionInput) error {
 		return fail(err)
 	}
 
-	jobID, alreadyRunning, err := p.infra.CreateDeployment(ctx, req)
+	infraJobID, alreadyRunning, err := p.infra.CreateDeployment(ctx, req)
 	if err != nil {
 		return fail(err)
 	}
 	if in.OnJob != nil {
-		in.OnJob(jobID)
+		in.OnJob(infraJobID)
 	}
 	if alreadyRunning {
 		// That job carries another run's SSH key, not ours.
 		return fail(errors.New("a VM creation for this session is already running; wait for it to finish and retry"))
 	}
-	job, err := p.infra.Wait(ctx, jobID, func(e infraclient.Event) {
+	job, err := p.infra.Wait(ctx, infraJobID, func(e infraclient.Event) {
 		if e.Step == "Creating VM" {
 			vmMayExist = true
 		}
-		// Its error text (codes, settings' names) is for the log only; the
-		// caller tells the panels in plain words.
-		if in.Quiet && e.Status == "error" {
+		// Its error text (codes, settings' names) is for the log only.
+		if e.Status == "error" {
 			log.Printf("[vm-auto-provision] %s: %s: %s", in.Username, e.Step, e.Message)
 			return
 		}
@@ -213,13 +199,13 @@ func (p *Provisioner) RunAutoProvision(in RunAutoProvisionInput) error {
 	// Flotilla join gateway: secure the server VM's gateway / connect the
 	// client VM to its own session's gateway. Secrets travel over SSH stdin
 	// only (see internal/postapply), never through the infra manager.
-	if in.SubmissionID != "" && out.PublicIP != "" {
+	if in.JobID != "" && out.PublicIP != "" {
 		// The session may have been stopped while the VM was being created.
-		if p.flow.Aborted(in.SubmissionID) {
+		if p.flow.Aborted(in.JobID) {
 			return fail(flauto.ErrAborted)
 		}
 		target := postapply.SSHTarget{Host: out.PublicIP, User: p.cfg.SSHUser, Port: p.cfg.SSHPort,
-			KeyPath: keyPath, KnownHosts: filepath.Join(workDir, "known_hosts"), Ctx: p.flow.Context(in.SubmissionID)}
+			KeyPath: keyPath, KnownHosts: filepath.Join(workDir, "known_hosts"), Ctx: p.flow.Context(in.JobID)}
 		if err := p.runPostApply(in, target, out.PublicIP, ev); err != nil {
 			return fail(err)
 		}
@@ -263,7 +249,7 @@ func newCreateRequest(in RunAutoProvisionInput, name, keyPath string) (infraclie
 	}
 	group := in.Group
 	if group == "" {
-		group = in.SubmissionID
+		group = in.JobID
 	}
 	return infraclient.CreateRequest{
 		Workload: Workload, Group: group, Name: name, Role: in.Role, Owner: in.Username,
@@ -296,34 +282,34 @@ func (p *Provisioner) stashPrivateKey(token, keyPath string, overwrite bool) {
 }
 
 // runPostApply runs the gateway steps that follow VM creation for an FL
-// submission's VM. For the server VM it secures the gateway and only then
-// announces the VM to flauto; for a client VM it waits for this submission's
+// job's VM. For the server VM it secures the gateway and only then
+// announces the VM to flauto; for a client VM it waits for this job's
 // own server VM and delivers the provider's VM credential.
 func (p *Provisioner) runPostApply(in RunAutoProvisionInput, target postapply.SSHTarget, ip string, ev *eventLogger) error {
 	emit := func(step, status, msg string) { ev.emit(step, "", status, msg) }
 	switch in.Role {
 	case "user":
-		cert, err := p.post.SecureGateway(target, ip, in.SubmissionID, emit)
+		cert, err := p.post.SecureGateway(target, ip, in.JobID, emit)
 		if err != nil {
 			return err
 		}
-		if err := p.flow.SetGatewayCA(in.SubmissionID, cert.CAPEM,
-			flauto.ContractPin{ProjectID: cert.ProjectID, ContractID: cert.ContractID}); err != nil {
+		if err := p.flow.SetGatewayCA(in.JobID, cert.CAPEM,
+			flauto.ContractPin{ContractID: cert.ContractID}); err != nil {
 			return err
 		}
 		// Keep this server VM's SSH key past the run's temp dir, so the FL
 		// output (final model) can be fetched from it after the session.
-		if err := p.flow.SaveOwnerAccess(in.SubmissionID, ip, target.KeyPath, target.KnownHosts); err != nil {
-			log.Printf("[vm-provisioning] submission %s: could not keep the server VM's SSH key for output collection: %v", in.SubmissionID, err)
+		if err := p.flow.SaveOwnerAccess(in.JobID, ip, target.KeyPath, target.KnownHosts); err != nil {
+			log.Printf("[vm-provisioning] job %s: could not keep the server VM's SSH key for output collection: %v", in.JobID, err)
 		}
-		p.flow.RegisterOwnerVM(in.SubmissionID, ip, in.Token)
+		p.flow.RegisterOwnerVM(in.JobID, ip, in.Token)
 		return nil
 	case "data-provider":
 		if in.CredentialID == "" {
 			return fmt.Errorf("no VM credential for this client VM — authorize the VM first")
 		}
 		emit("Waiting for server VM", "running", "Waiting for this session's server VM and gateway")
-		ownerIP, caPEM, err := p.flow.WaitOwnerIP(in.SubmissionID, p.cfg.OwnerWaitTimeout)
+		ownerIP, caPEM, err := p.flow.WaitOwnerIP(in.JobID, p.cfg.OwnerWaitTimeout)
 		if err != nil {
 			p.creds.Drop(in.CredentialID)
 			return err
@@ -334,7 +320,7 @@ func (p *Provisioner) runPostApply(in RunAutoProvisionInput, target postapply.SS
 			return err
 		}
 		return p.post.DeliverClient(target, postapply.ClientInput{
-			SubmissionID: in.SubmissionID, CredentialID: in.CredentialID, Token: token,
+			JobID: in.JobID, CredentialID: in.CredentialID, Token: token,
 			SelfIP: ip, GatewayHost: ownerIP, CAPEM: caPEM,
 		}, emit)
 	}

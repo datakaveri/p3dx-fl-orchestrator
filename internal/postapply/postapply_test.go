@@ -13,18 +13,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/config"
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/gatewayca"
-	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/keycloak"
 )
 
 // The test binary doubles as a fake ssh: when FAKE_SSH_DIR is set it records
@@ -156,58 +152,55 @@ func installs(t *testing.T, dir string) map[string]installRec {
 	return m
 }
 
-// backend fakes Keycloak and gov_layer's VM-credential routes on one server, plus gov_layer's
-// contract check (gate) and a real gateway CA.
+// backend is gov_layer's contract check (gate) and a real gateway CA.
 type backend struct {
-	srv *httptest.Server
+	gate *stubGate
+	ca   *gatewayca.CA
+	db   *memCA
+}
 
-	mu        sync.Mutex
-	aaaStatus int
-	aaaAuth   string
-	aaaPath   string
-	aaaCalls  int
+// memCA is the database of the gateway CA (memdb would be an import cycle).
+type memCA struct {
+	key, cert []byte
+	records   []gatewayca.Record
+}
 
-	gate  *stubGate
-	ca    *gatewayca.CA
-	caDir string
+func (m *memCA) ServiceKey(context.Context, string) ([]byte, []byte, error) {
+	return m.key, m.cert, nil
+}
+
+func (m *memCA) AddServiceKey(_ context.Context, _ string, key, cert []byte) error {
+	m.key, m.cert = key, cert
+	return nil
+}
+
+func (m *memCA) RecordCertificate(_ context.Context, r gatewayca.Record) error {
+	m.records = append(m.records, r)
+	return nil
 }
 
 // stubGate stands in for gov_layer's contract check.
 type stubGate struct {
 	err     error
-	gotSID  string
+	gotID   string
 	gotCall int
 }
 
 var testValidUntil = time.Date(2099, 1, 1, 0, 0, 0, 0, time.UTC)
 
-func (g *stubGate) GatewayAuthorization(_ context.Context, submissionID string, _ time.Time) (*gatewayca.Authorization, error) {
-	g.gotSID, g.gotCall = submissionID, g.gotCall+1
+func (g *stubGate) GatewayAuthorization(_ context.Context, jobID string, _ time.Time) (*gatewayca.Authorization, error) {
+	g.gotID, g.gotCall = jobID, g.gotCall+1
 	if g.err != nil {
 		return nil, g.err
 	}
-	return &gatewayca.Authorization{ContractID: "c1", ProjectID: "p1", JobID: "j1", SubmissionID: submissionID,
+	return &gatewayca.Authorization{ContractID: "c1", JobID: jobID,
 		ValidUntil: testValidUntil, Parties: []gatewayca.Party{{ID: "u1", Name: "prov-a"}}}, nil
 }
 
 func newBackend(t *testing.T) *backend {
-	b := &backend{aaaStatus: 200, gate: &stubGate{}}
-	mux := http.NewServeMux()
-	mux.HandleFunc("/realms/master/protocol/openid-connect/token", func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"access_token":"svc-token","expires_in":300}`))
-	})
-	mux.HandleFunc("/aaa/p3dx/internal/fl/vm-credentials/", func(w http.ResponseWriter, r *http.Request) {
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		b.aaaCalls++
-		b.aaaAuth = r.Header.Get("Authorization")
-		b.aaaPath = r.Method + " " + r.URL.Path
-		w.WriteHeader(b.aaaStatus)
-	})
-	b.srv = httptest.NewServer(mux)
-	t.Cleanup(b.srv.Close)
-	b.caDir = t.TempDir()
-	ca, err := gatewayca.LoadOrCreate(filepath.Join(b.caDir, "ca.key"), filepath.Join(b.caDir, "ca.pem"), filepath.Join(b.caDir, "records"))
+	b := &backend{gate: &stubGate{}}
+	b.db = &memCA{}
+	ca, err := gatewayca.LoadOrCreate(context.Background(), b.db)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -215,15 +208,18 @@ func newBackend(t *testing.T) *backend {
 	return b
 }
 
+const (
+	testIssuer = "http://orch:3002"
+	testJWKS   = "http://orch:3002/p3dx/fl/gateway-keys$x"
+)
+
 func (b *backend) runner() *Runner {
 	cfg := &config.Config{
-		KeycloakBaseURL: b.srv.URL, KeycloakRealm: "master",
-		KeycloakClientID: "orch", KeycloakClientSecret: "secret",
-		GovLayerURL: b.srv.URL + "/gov", AAAURL: b.srv.URL + "/aaa", AAAPublicURL: "https://aaa.example",
-		GatewayDir: "/etc/flotilla-gateway", SidecarDir: "/etc/flotilla-sidecar", VMFlotillaDir: "flotilla",
+		AAAPublicURL: "https://aaa.example",
+		GatewayDir:   "/etc/flotilla-gateway", SidecarDir: "/etc/flotilla-sidecar", VMFlotillaDir: "flotilla",
 		GatewayUID: "10001", GatewayReadyTimeout: 2 * time.Second,
 	}
-	return New(cfg, keycloak.NewTokenSource(cfg.KeycloakBaseURL, cfg.KeycloakRealm, cfg.KeycloakClientID, cfg.KeycloakClientSecret), b.ca, b.gate)
+	return New(cfg, b.ca, b.gate, testIssuer, testJWKS)
 }
 
 var target = SSHTarget{Host: "10.0.0.5", User: "azureuser", Port: "22", KeyPath: "/k/id", KnownHosts: "/k/kh"}
@@ -240,8 +236,8 @@ func TestSecureGateway(t *testing.T) {
 	if cert.Serial == "" || cert.CAPEM != string(b.ca.CAPEM()) || cert.ContractID != "c1" || cert.NotAfter != "2099-01-01T00:00:00Z" {
 		t.Fatalf("unexpected cert: %+v", cert)
 	}
-	if b.gate.gotCall != 1 || b.gate.gotSID != "s1" {
-		t.Fatalf("contract gate calls = %d (sid %q)", b.gate.gotCall, b.gate.gotSID)
+	if b.gate.gotCall != 1 || b.gate.gotID != "s1" {
+		t.Fatalf("contract gate calls = %d (sid %q)", b.gate.gotCall, b.gate.gotID)
 	}
 	block, _ := pem.Decode([]byte(cert.CertPEM))
 	if block == nil {
@@ -256,8 +252,8 @@ func TestSecureGateway(t *testing.T) {
 	if _, err := leaf.Verify(x509.VerifyOptions{Roots: pool, DNSName: "20.1.2.3", KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}); err != nil {
 		t.Fatalf("issued certificate does not verify against the CA: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(b.caDir, "records", cert.Serial+".json")); err != nil {
-		t.Fatalf("issued certificate not recorded: %v", err)
+	if len(b.db.records) != 1 || b.db.records[0].Serial != cert.Serial {
+		t.Fatalf("issued certificate not recorded: %+v", b.db.records)
 	}
 	ins := installs(t, dir)
 	for _, name := range []string{"tls.crt", "ca.crt", "parties.json"} {
@@ -307,8 +303,8 @@ func TestSecureGatewayContractRejected(t *testing.T) {
 	if ins := installs(t, dir); len(ins) != 0 {
 		t.Fatalf("files installed despite the contract check failing: %v", ins)
 	}
-	if entries, _ := os.ReadDir(filepath.Join(b.caDir, "records")); len(entries) != 0 {
-		t.Fatalf("certificate issued despite the contract check failing: %v", entries)
+	if len(b.db.records) != 0 {
+		t.Fatalf("certificate issued despite the contract check failing: %+v", b.db.records)
 	}
 }
 
@@ -328,7 +324,7 @@ func TestDeliverClient(t *testing.T) {
 	tok := []byte(offlineToken)
 	var msgs []string
 	err := b.runner().DeliverClient(target, ClientInput{
-		SubmissionID: "s1", CredentialID: "cred-1", Token: tok,
+		JobID: "s1", CredentialID: "cred-1", Token: tok,
 		SelfIP: "20.9.9.9", GatewayHost: "20.1.2.3", CAPEM: "CA",
 	}, func(step, status, msg string) { msgs = append(msgs, step+"|"+status+"|"+msg) })
 	if err != nil {
@@ -385,26 +381,6 @@ func TestDeliverClient(t *testing.T) {
 		if strings.Contains(m, offlineToken) {
 			t.Fatalf("offline token in emitted event: %q", m)
 		}
-	}
-	if b.aaaCalls != 1 || b.aaaAuth != "Bearer svc-token" ||
-		b.aaaPath != "POST /aaa/p3dx/internal/fl/vm-credentials/cred-1/delivered" {
-		t.Errorf("aaa callback: calls=%d auth=%q path=%q", b.aaaCalls, b.aaaAuth, b.aaaPath)
-	}
-}
-
-func TestDeliverClientAAAFailureNotFatal(t *testing.T) {
-	setupFakeSSH(t)
-	b := newBackend(t)
-	b.aaaStatus = http.StatusInternalServerError
-	var last string
-	err := b.runner().DeliverClient(target, ClientInput{SubmissionID: "s1", CredentialID: "cred-1",
-		Token: []byte(offlineToken), SelfIP: "1.1.1.1", GatewayHost: "2.2.2.2", CAPEM: "CA"},
-		func(step, status, msg string) { last = status })
-	if err != nil {
-		t.Fatalf("aaa failure failed delivery: %v", err)
-	}
-	if b.aaaCalls != 1 || last != "ok" {
-		t.Errorf("aaa calls=%d last status=%q", b.aaaCalls, last)
 	}
 }
 

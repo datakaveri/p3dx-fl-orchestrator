@@ -8,14 +8,12 @@ import (
 	"time"
 )
 
-// Queue mode: the gateway is told to trust the orchestrator's own tokens
-// before it starts, and nobody else is told about a delivered credential.
-func TestUseOwnTokens(t *testing.T) {
+// The gateway is told to trust the orchestrator's own tokens before it starts.
+func TestGatewayTrustsOwnTokens(t *testing.T) {
 	t.Setenv("GORACE", "atexit_sleep_ms=0") // or each fake ssh takes a second under -race
 	dir := setupFakeSSH(t)
 	b := newBackend(t)
 	r := b.runner()
-	r.UseOwnTokens("http://orch:3002", "http://orch:3002/p3dx/fl/gateway-keys$x")
 	if _, err := r.SecureGateway(target, "20.1.2.3", "s1", noEmit); err != nil {
 		t.Fatal(err)
 	}
@@ -36,16 +34,6 @@ func TestUseOwnTokens(t *testing.T) {
 	}
 	if strings.Join(order, ",") != "override,up" {
 		t.Fatalf("order = %v", order)
-	}
-	err := r.DeliverClient(target, ClientInput{SubmissionID: "s1", CredentialID: "c1", Token: []byte("secret"),
-		SelfIP: "10.0.0.5", GatewayHost: "20.1.2.3", CAPEM: "ca"}, noEmit)
-	if err != nil {
-		t.Fatal(err)
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.aaaCalls != 0 {
-		t.Fatalf("told gov_layer about the delivery %d times", b.aaaCalls)
 	}
 }
 

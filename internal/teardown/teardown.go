@@ -1,9 +1,7 @@
 // Package teardown deletes an FL session's VMs once the session is over:
 // one destroy job per VM (the server VM and each provider's client VM), run
 // by p3dx-infra-manager, which authenticates it like the VM's creation.
-// Progress is kept per submission in a JSON record (restart-safe), and
-// gov_layer is told when a provider must paste a fresh ARM token, and when
-// parts or the whole session are deleted.
+// Progress is kept per job in a record in the database (restart-safe).
 package teardown
 
 import (
@@ -12,16 +10,14 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"os"
-	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/govclient"
+	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/fljob"
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/infraclient"
+	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/persist"
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/provisioning"
 )
 
@@ -45,11 +41,9 @@ const (
 
 // Part is one provisioning run's VM (one infra manager deployment).
 type Part struct {
-	Role     string `json:"role"`
-	Username string `json:"username"`
-	StateKey string `json:"stateKey"`
-	// StatePath is only read from records written before the infra manager.
-	StatePath     string   `json:"statePath,omitempty"`
+	Role          string   `json:"role"`
+	Username      string   `json:"username"`
+	StateKey      string   `json:"stateKey"`
 	VMName        string   `json:"vmName,omitempty"`
 	ResourceGroup string   `json:"resourceGroup,omitempty"`
 	Status        string   `json:"status"`
@@ -58,139 +52,158 @@ type Part struct {
 	UpdatedAt     string   `json:"updatedAt"`
 }
 
-// Record is one submission's teardown, persisted as <dir>/<submission>.json.
+// Record is one job's teardown.
 type Record struct {
-	SubmissionID string  `json:"submissionId"`
-	Status       string  `json:"status"`
-	Message      string  `json:"message,omitempty"`
-	Parts        []*Part `json:"parts"`
-	CreatedAt    string  `json:"createdAt"`
-	UpdatedAt    string  `json:"updatedAt"`
-	// SessionNotified: gov_layer was told the whole session is deleted.
-	SessionNotified bool `json:"sessionNotified,omitempty"`
+	JobID     string  `json:"jobId"`
+	Status    string  `json:"status"`
+	Message   string  `json:"message,omitempty"`
+	Parts     []*Part `json:"parts"`
+	CreatedAt string  `json:"createdAt"`
+	UpdatedAt string  `json:"updatedAt"`
 }
 
 var (
-	// ErrNotFound: no teardown record for the submission.
-	ErrNotFound = errors.New("no teardown for this submission")
+	// ErrNotFound: no teardown record for the job.
+	ErrNotFound = errors.New("no teardown for this job")
 	// ErrNoPending: the provider has no part waiting for a token or retry.
 	ErrNoPending = errors.New("NO_PENDING_TEARDOWN")
 )
 
 // Infra is the infra manager side (*infraclient.Client): which VMs exist
-// under a submission's name, and destroy jobs.
+// under a job's name, and destroy jobs.
 type Infra interface {
 	Health(ctx context.Context) (*infraclient.Health, error)
 	ListDeployments(ctx context.Context, workload, name string) ([]infraclient.Deployment, error)
 	Destroy(ctx context.Context, workload, name, stateKey string, planOnly bool) (string, error)
-	Wait(ctx context.Context, jobID string, onEvent func(infraclient.Event)) (*infraclient.Job, error)
+	Wait(ctx context.Context, infraJobID string, onEvent func(infraclient.Event)) (*infraclient.Job, error)
 }
 
-// Gov is the gov_layer side (*govclient.Client): the contract's providers
-// (to map an old run's state dir to its provider) and the notifications.
-type Gov interface {
-	ContractParties(ctx context.Context, submissionID string) (*govclient.Parties, error)
-	TeardownNotify(ctx context.Context, n govclient.TeardownNotice) error
+// Jobs is the saved jobs' side (*fljob.Store): the contract's providers, to
+// tell whose a VM is that the infra manager lists without an owner.
+type Jobs interface {
+	ContractParties(ctx context.Context, jobID string) (*fljob.Parties, error)
+}
+
+// Database is where the records are kept.
+type Database interface {
+	// LoadTeardown returns the job's record, ErrNotFound if there is none.
+	LoadTeardown(ctx context.Context, jobID string) (*Record, error)
+	SaveTeardown(ctx context.Context, rec Record) error
+	// UnfinishedTeardowns returns the records running or incomplete.
+	UnfinishedTeardowns(ctx context.Context) ([]*Record, error)
 }
 
 // Options configure a Manager.
 type Options struct {
-	StateDir string // where records live (TEARDOWN_STATE_DIR)
+	Database Database
 	Infra    Infra
-	Gov      Gov
-	// Panels, if set, gets "Cleanup" events on the submission's
+	Jobs     Jobs
+	// Panels, if set, gets "Cleanup" events on the job's
 	// provisioning panels (*vmsession.Store); see panels.go.
 	Panels Panels
-	// Progress, if set, gets one line per step (fl-teardown's output).
+	// Progress, if set, gets one line per step.
 	Progress func(line string)
 }
 
 // SetProgress sets Options.Progress (before any teardown starts).
 func (m *Manager) SetProgress(f func(line string)) { m.o.Progress = f }
 
-// Manager runs teardowns, one at a time per submission.
+// Manager runs teardowns, one at a time per job.
 type Manager struct {
 	o Options
 
 	// How long a destroy waits while the infra manager is still creating the
-	// VM (0: it fails at once), and how often it asks again (0: 5s). Set
-	// before any teardown starts.
+	// VM, since a failed session may still have one being created (0: it
+	// fails at once), and how often it asks again (0: 5s). Set before any
+	// teardown starts.
 	BusyWait, BusyRetry time.Duration
-	// PlainReasons: what went wrong is said in plain words; the infra
-	// manager's own text goes to the log only.
-	PlainReasons bool
 
 	mu      sync.Mutex
-	running map[string]*run // submission -> in-flight run
+	running map[string]*run // job -> in-flight run
 	records map[string]*Record
-	fileMu  sync.Mutex
+	// unsaved is the newest state of each record not yet in the database.
+	unsaved map[string]*Record
+	saver   persist.Saver
 }
 
 type run struct{ again bool }
 
 // New returns a Manager.
 func New(o Options) *Manager {
-	return &Manager{o: o, running: map[string]*run{}, records: map[string]*Record{}}
-}
-
-var unsafeName = regexp.MustCompile(`[^A-Za-z0-9_.-]`)
-
-func (m *Manager) path(submissionID string) string {
-	return filepath.Join(m.o.StateDir, unsafeName.ReplaceAllString(submissionID, "_")+".json")
+	return &Manager{o: o, BusyWait: 10 * time.Minute, running: map[string]*run{}, records: map[string]*Record{},
+		unsaved: map[string]*Record{}}
 }
 
 func now() string { return time.Now().UTC().Format(time.RFC3339) }
 
-// load returns the submission's record (in memory if a run holds it).
-func (m *Manager) load(submissionID string) (*Record, error) {
+// errRead: the database could not be asked for a record.
+var errRead = errors.New("read teardown record")
+
+// readRetry is how long a failed look at the database waits before the next.
+const readRetry = time.Second
+
+// load returns the job's record (in memory if a run holds it, or if it is not
+// saved yet).
+func (m *Manager) load(jobID string) (*Record, error) {
 	m.mu.Lock()
-	if rec, ok := m.records[submissionID]; ok {
+	if rec, ok := m.records[jobID]; ok {
 		m.mu.Unlock()
 		return rec, nil
 	}
+	if rec, ok := m.unsaved[jobID]; ok {
+		m.mu.Unlock()
+		return clone(rec), nil
+	}
 	m.mu.Unlock()
-	b, err := os.ReadFile(m.path(submissionID))
-	if errors.Is(err, os.ErrNotExist) {
+	rec, err := m.o.Database.LoadTeardown(context.Background(), jobID)
+	if errors.Is(err, ErrNotFound) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w %s: %w", errRead, jobID, err)
 	}
-	var rec Record
-	if err := json.Unmarshal(b, &rec); err != nil {
-		return nil, fmt.Errorf("teardown record %s: %w", submissionID, err)
-	}
-	return &rec, nil
+	// An empty id would list no VMs, and every part would pass for deleted.
+	rec.JobID = jobID
+	return rec, nil
 }
 
-// save writes rec atomically (caller holds m.mu or owns rec).
-func (m *Manager) save(rec *Record) {
+// saveLocked notes rec's state to be saved (caller holds m.mu); flush writes it.
+func (m *Manager) saveLocked(rec *Record) {
 	rec.UpdatedAt = now()
-	b, err := json.MarshalIndent(rec, "", "  ")
-	if err != nil {
-		log.Printf("[teardown] %s: encode record: %v", rec.SubmissionID, err)
-		return
-	}
-	m.fileMu.Lock()
-	defer m.fileMu.Unlock()
-	if err := os.MkdirAll(m.o.StateDir, 0o700); err != nil {
-		log.Printf("[teardown] %s: %v", rec.SubmissionID, err)
-		return
-	}
-	ignore := filepath.Join(m.o.StateDir, ".gitignore")
-	if _, err := os.Stat(ignore); os.IsNotExist(err) {
-		_ = os.WriteFile(ignore, []byte("*\n"), 0o600)
-	}
-	dst := m.path(rec.SubmissionID)
-	tmp := dst + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err == nil {
-		err = os.Rename(tmp, dst)
-		if err != nil {
-			log.Printf("[teardown] %s: save record: %v", rec.SubmissionID, err)
+	m.unsaved[rec.JobID] = clone(rec)
+}
+
+// flush writes the newest state of the job's record. A write that fails is
+// tried again until it works.
+func (m *Manager) flush(jobID string) {
+	_ = m.saver.Save("teardown "+jobID, func() error {
+		m.mu.Lock()
+		rec := m.unsaved[jobID]
+		m.mu.Unlock()
+		if rec == nil {
+			return nil
 		}
-	} else {
-		log.Printf("[teardown] %s: save record: %v", rec.SubmissionID, err)
-	}
+		if err := m.o.Database.SaveTeardown(context.Background(), *rec); err != nil {
+			return err
+		}
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if m.unsaved[jobID] == rec {
+			delete(m.unsaved, jobID)
+		}
+		return nil
+	})
+}
+
+// Flush saves what could not be saved yet, until ctx ends.
+func (m *Manager) Flush(ctx context.Context) int { return m.saver.Flush(ctx) }
+
+// clone is a deep copy of rec.
+func clone(rec *Record) *Record {
+	b, _ := json.Marshal(rec)
+	var out Record
+	_ = json.Unmarshal(b, &out)
+	return &out
 }
 
 // snapshot is a deep copy of rec, safe to hand out.
@@ -200,25 +213,22 @@ func (m *Manager) snapshot(rec *Record) *Record {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	b, _ := json.Marshal(rec)
-	var out Record
-	_ = json.Unmarshal(b, &out)
-	return &out
+	return clone(rec)
 }
 
-// Get returns the submission's teardown record (ErrNotFound if none).
-func (m *Manager) Get(submissionID string) (*Record, error) {
-	rec, err := m.load(submissionID)
+// Get returns the job's teardown record (ErrNotFound if none).
+func (m *Manager) Get(jobID string) (*Record, error) {
+	rec, err := m.load(jobID)
 	if err != nil {
 		return nil, err
 	}
 	return m.snapshot(rec), nil
 }
 
-// discover merges the submission's deployments, as the infra manager lists
+// discover merges the job's deployments, as the infra manager lists
 // them, into rec. A part whose deployment is gone was deleted elsewhere.
 func (m *Manager) discover(ctx context.Context, rec *Record) error {
-	deps, err := m.o.Infra.ListDeployments(ctx, provisioning.Workload, provisioning.VMName(rec.SubmissionID, "", ""))
+	deps, err := m.o.Infra.ListDeployments(ctx, provisioning.Workload, provisioning.VMName(rec.JobID))
 	if err != nil {
 		return err
 	}
@@ -227,7 +237,7 @@ func (m *Manager) discover(ctx context.Context, rec *Record) error {
 		known[p.StateKey] = p
 	}
 	listed := map[string]bool{}
-	var parties *govclient.Parties
+	var parties *fljob.Parties
 	for _, d := range deps {
 		listed[d.StateKey] = true
 		p := known[d.StateKey]
@@ -236,7 +246,7 @@ func (m *Manager) discover(ctx context.Context, rec *Record) error {
 			rec.Parts = append(rec.Parts, p)
 			known[d.StateKey] = p
 		} else if p.Status == StatusDeleted {
-			// The VM came back (a new run for the same submission).
+			// The VM came back (a new run for the same job).
 			p.Status, p.Message, p.Summary = StatusPending, "", nil
 		}
 		p.Role, p.VMName, p.ResourceGroup = d.Role, d.VMName, d.ResourceGroup
@@ -246,11 +256,11 @@ func (m *Manager) discover(ctx context.Context, rec *Record) error {
 		if p.Role != "data-provider" || p.Username != "" {
 			continue
 		}
-		// An old run without run.json has no owner: match its instance key
-		// against the contract's providers.
-		if parties == nil && m.o.Gov != nil {
+		// Listed without an owner (e.g. still being created): match its
+		// instance key against the contract's providers.
+		if parties == nil && m.o.Jobs != nil {
 			c, cancel := context.WithTimeout(ctx, 15*time.Second)
-			parties, _ = m.o.Gov.ContractParties(c, rec.SubmissionID)
+			parties, _ = m.o.Jobs.ContractParties(c, rec.JobID)
 			cancel()
 		}
 		if parties != nil {
@@ -280,87 +290,106 @@ func retryable(status string) bool {
 	return false
 }
 
-// Start (re)starts the submission's teardown in the background and returns
+// Start (re)starts the job's teardown in the background and returns
 // its record: every part not yet deleted is tried (again). If a teardown
 // is already running for it, it is run once more when that one ends.
-func (m *Manager) Start(submissionID string) (*Record, error) {
+func (m *Manager) Start(jobID string) (*Record, error) {
 	m.mu.Lock()
-	if r, ok := m.running[submissionID]; ok {
+	if r, ok := m.running[jobID]; ok {
 		r.again = true
-		rec := m.records[submissionID]
+		rec := m.records[jobID]
 		m.mu.Unlock()
 		return m.snapshot(rec), nil
 	}
-	m.running[submissionID] = &run{}
+	m.running[jobID] = &run{}
 	m.mu.Unlock()
 
-	rec, err := m.begin(context.Background(), submissionID)
+	rec, err := m.begin(context.Background(), jobID)
 	if err != nil {
 		m.mu.Lock()
-		delete(m.running, submissionID)
+		delete(m.running, jobID)
 		m.mu.Unlock()
 		return nil, err
 	}
 	snap := m.snapshot(rec)
-	go m.loop(context.Background(), submissionID, rec)
+	go m.loop(context.Background(), jobID, rec)
 	return snap, nil
 }
 
-// Run tears the submission's VMs down and waits for the result (fl-teardown).
-func (m *Manager) Run(ctx context.Context, submissionID string) (*Record, error) {
+// Run tears the job's VMs down and waits for the result.
+func (m *Manager) Run(ctx context.Context, jobID string) (*Record, error) {
 	m.mu.Lock()
-	if _, ok := m.running[submissionID]; ok {
+	if _, ok := m.running[jobID]; ok {
 		m.mu.Unlock()
-		return nil, errors.New("a teardown for this submission is already running")
+		return nil, errors.New("a teardown for this job is already running")
 	}
-	m.running[submissionID] = &run{}
+	m.running[jobID] = &run{}
 	m.mu.Unlock()
-	rec, err := m.begin(ctx, submissionID)
+	rec, err := m.begin(ctx, jobID)
 	if err != nil {
 		m.mu.Lock()
-		delete(m.running, submissionID)
+		delete(m.running, jobID)
 		m.mu.Unlock()
 		return nil, err
 	}
-	m.loop(ctx, submissionID, rec)
+	m.loop(ctx, jobID, rec)
 	return m.snapshot(rec), nil
 }
 
-// Running reports whether a teardown of the submission is in progress.
-func (m *Manager) Running(submissionID string) bool {
+// Running reports whether a teardown of the job is in progress.
+func (m *Manager) Running(jobID string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	_, ok := m.running[submissionID]
+	_, ok := m.running[jobID]
 	return ok
 }
 
-// Unfinished returns the records that still have VMs to delete.
-func (m *Manager) Unfinished() []*Record {
-	var out []*Record
-	entries, _ := os.ReadDir(m.o.StateDir)
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
-			continue
+// Unfinished returns the records that still have VMs to delete. It asks until
+// the database answers; the error is ctx's.
+func (m *Manager) Unfinished(ctx context.Context) ([]*Record, error) {
+	saved, err := m.o.Database.UnfinishedTeardowns(ctx)
+	for said := false; err != nil; saved, err = m.o.Database.UnfinishedTeardowns(ctx) {
+		if !said {
+			said = true
+			log.Printf("[teardown] list unfinished teardowns, trying again: %v", err)
 		}
-		b, err := os.ReadFile(filepath.Join(m.o.StateDir, e.Name()))
-		if err != nil {
-			continue
-		}
-		var rec Record
-		if json.Unmarshal(b, &rec) != nil || rec.SubmissionID == "" {
-			continue
-		}
-		if rec.Status == RecordRunning || rec.Status == RecordIncomplete {
-			out = append(out, &rec)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(readRetry):
 		}
 	}
-	return out
+	// What is in memory is newer than what was saved.
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	newer := map[string]*Record{}
+	for id, rec := range m.unsaved {
+		newer[id] = rec
+	}
+	for id, rec := range m.records {
+		newer[id] = rec
+	}
+	var out []*Record
+	add := func(rec *Record) {
+		if rec.JobID != "" && (rec.Status == RecordRunning || rec.Status == RecordIncomplete) {
+			out = append(out, clone(rec))
+		}
+	}
+	for _, rec := range saved {
+		if newer[rec.JobID] == nil {
+			add(rec)
+		}
+	}
+	for _, rec := range newer {
+		add(rec)
+	}
+	return out, nil
 }
 
-// Retry retries one provider's part if it needs a token or failed (gov_layer
+// Retry retries one provider's part if it needs a token or failed (flrun
 // calls it once the provider pasted a fresh token). ErrNoPending otherwise.
-func (m *Manager) Retry(submissionID, username string) (*Record, error) {
-	rec, err := m.load(submissionID)
+func (m *Manager) Retry(jobID, username string) (*Record, error) {
+	rec, err := m.load(jobID)
 	if errors.Is(err, ErrNotFound) {
 		return nil, ErrNoPending
 	}
@@ -379,37 +408,34 @@ func (m *Manager) Retry(submissionID, username string) (*Record, error) {
 	if !found {
 		return nil, ErrNoPending
 	}
-	return m.Start(submissionID)
+	return m.Start(jobID)
 }
 
 // Resume restarts teardowns a restart interrupted (records still "running").
 func (m *Manager) Resume() {
-	entries, _ := os.ReadDir(m.o.StateDir)
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+	unfinished, _ := m.Unfinished(context.Background())
+	for _, rec := range unfinished {
+		if rec.Status != RecordRunning {
 			continue
 		}
-		b, err := os.ReadFile(filepath.Join(m.o.StateDir, e.Name()))
+		log.Printf("[teardown] %s: resuming an interrupted teardown", rec.JobID)
+		_, err := m.Start(rec.JobID)
+		for errors.Is(err, errRead) {
+			time.Sleep(readRetry)
+			_, err = m.Start(rec.JobID)
+		}
 		if err != nil {
-			continue
-		}
-		var rec Record
-		if json.Unmarshal(b, &rec) != nil || rec.Status != RecordRunning || rec.SubmissionID == "" {
-			continue
-		}
-		log.Printf("[teardown] %s: resuming an interrupted teardown", rec.SubmissionID)
-		if _, err := m.Start(rec.SubmissionID); err != nil {
-			log.Printf("[teardown] %s: resume: %v", rec.SubmissionID, err)
+			log.Printf("[teardown] %s: resume: %v", rec.JobID, err)
 		}
 	}
 }
 
 // begin loads (or creates) the record, discovers parts and holds it in
 // memory for the run.
-func (m *Manager) begin(ctx context.Context, submissionID string) (*Record, error) {
-	rec, err := m.load(submissionID)
+func (m *Manager) begin(ctx context.Context, jobID string) (*Record, error) {
+	rec, err := m.load(jobID)
 	if errors.Is(err, ErrNotFound) {
-		rec = &Record{SubmissionID: submissionID, CreatedAt: now()}
+		rec = &Record{JobID: jobID, CreatedAt: now()}
 	} else if err != nil {
 		return nil, err
 	}
@@ -417,22 +443,22 @@ func (m *Manager) begin(ctx context.Context, submissionID string) (*Record, erro
 		return nil, err
 	}
 	m.mu.Lock()
-	m.records[submissionID] = rec
+	m.records[jobID] = rec
 	m.mu.Unlock()
 	return rec, nil
 }
 
-func (m *Manager) loop(ctx context.Context, submissionID string, rec *Record) {
+func (m *Manager) loop(ctx context.Context, jobID string, rec *Record) {
 	defer func() {
 		m.mu.Lock()
-		delete(m.running, submissionID)
-		delete(m.records, submissionID)
+		delete(m.running, jobID)
+		delete(m.records, jobID)
 		m.mu.Unlock()
 	}()
 	for {
 		m.once(ctx, rec)
 		m.mu.Lock()
-		r := m.running[submissionID]
+		r := m.running[jobID]
 		again := r != nil && r.again
 		if again {
 			r.again = false
@@ -444,7 +470,7 @@ func (m *Manager) loop(ctx context.Context, submissionID string, rec *Record) {
 		// On a copy: Get and Retry read rec while discover works.
 		fresh := m.snapshot(rec)
 		if err := m.discover(ctx, fresh); err != nil {
-			log.Printf("[teardown] %s: list VMs: %v", submissionID, err)
+			log.Printf("[teardown] %s: list VMs: %v", jobID, err)
 			continue
 		}
 		m.mu.Lock()
@@ -454,9 +480,9 @@ func (m *Manager) loop(ctx context.Context, submissionID string, rec *Record) {
 }
 
 // once runs every retryable part of rec concurrently, then settles the
-// record's status and the session notification.
+// record's status.
 func (m *Manager) once(ctx context.Context, rec *Record) {
-	sub := rec.SubmissionID
+	jobID := rec.JobID
 	dryRun := m.dryRun(ctx)
 	m.mu.Lock()
 	if dryRun {
@@ -466,10 +492,11 @@ func (m *Manager) once(ctx context.Context, rec *Record) {
 			}
 		}
 		rec.Status, rec.Message = RecordSkipped, "dry-run mode: nothing torn down"
-		m.save(rec)
+		m.saveLocked(rec)
 		m.mu.Unlock()
+		m.flush(jobID)
 		m.progress(rec.Message)
-		m.panelSummary(sub, "done", "Dry-run mode: the VMs are kept", nil)
+		m.panelSummary(jobID, "done", "Dry-run mode: the VMs are kept", nil)
 		return
 	}
 	var todo []*Part
@@ -480,11 +507,12 @@ func (m *Manager) once(ctx context.Context, rec *Record) {
 		}
 	}
 	rec.Status, rec.Message = RecordRunning, ""
-	m.save(rec)
+	m.saveLocked(rec)
 	m.mu.Unlock()
+	m.flush(jobID)
 
 	if len(todo) > 0 {
-		m.progress(fmt.Sprintf("Deleting %d VM(s) of submission %s", len(todo), sub))
+		m.progress(fmt.Sprintf("Deleting %d VM(s) of job %s", len(todo), jobID))
 	}
 	var wg sync.WaitGroup
 	for _, p := range todo {
@@ -509,31 +537,26 @@ func (m *Manager) once(ctx context.Context, rec *Record) {
 			waiting = append(waiting, orUnknown(p.Username))
 		}
 	}
-	notifySession := false
 	if deleted == total {
 		rec.Status = RecordDone
 		rec.Message = fmt.Sprintf("%d VM(s) deleted", total)
 		if total == 0 {
 			rec.Message = "no VMs to delete"
 		}
-		notifySession = total > 0 && !rec.SessionNotified
-		rec.SessionNotified = rec.SessionNotified || notifySession
 	} else {
 		rec.Status = RecordIncomplete
 		rec.Message = fmt.Sprintf("%d of %d VMs deleted — waiting on %s", deleted, total, strings.Join(waiting, ", "))
 	}
 	msg, status := rec.Message, rec.Status
-	m.save(rec)
+	m.saveLocked(rec)
 	m.mu.Unlock()
+	m.flush(jobID)
 
 	m.progress("Teardown " + status + ": " + msg)
 	if status == RecordDone {
-		m.panelSummary(sub, "done", allDeletedMessage(total), todo)
+		m.panelSummary(jobID, "done", allDeletedMessage(total), todo)
 	} else {
-		m.panelSummary(sub, "error", msg, todo)
-	}
-	if notifySession {
-		m.notify(sub, "", govclient.TeardownSessionDone, msg)
+		m.panelSummary(jobID, "error", msg, todo)
 	}
 }
 
@@ -548,14 +571,14 @@ func (m *Manager) dryRun(ctx context.Context) bool {
 // destroy runs one part's destroy (or, planOnly, `plan -destroy`) job and
 // returns terraform's summary lines. A deployment that is already gone is
 // no failure.
-func (m *Manager) destroy(ctx context.Context, sub string, p *Part, planOnly bool) ([]string, error) {
+func (m *Manager) destroy(ctx context.Context, jobID string, p *Part, planOnly bool) ([]string, error) {
 	every := m.BusyRetry
 	if every <= 0 {
 		every = 5 * time.Second
 	}
 	giveUp := time.Now().Add(m.BusyWait)
 	for {
-		id, err := m.o.Infra.Destroy(ctx, provisioning.Workload, provisioning.VMName(sub, "", ""), p.StateKey, planOnly)
+		infraJobID, err := m.o.Infra.Destroy(ctx, provisioning.Workload, provisioning.VMName(jobID), p.StateKey, planOnly)
 		if errors.Is(err, infraclient.ErrNotFound) {
 			return nil, nil
 		}
@@ -571,7 +594,7 @@ func (m *Manager) destroy(ctx context.Context, sub string, p *Part, planOnly boo
 		if err != nil {
 			return nil, err
 		}
-		job, err := m.o.Infra.Wait(ctx, id, nil)
+		job, err := m.o.Infra.Wait(ctx, infraJobID, nil)
 		var summary []string
 		if job != nil {
 			summary = job.Summary
@@ -582,15 +605,16 @@ func (m *Manager) destroy(ctx context.Context, sub string, p *Part, planOnly boo
 
 // part destroys one part's VM and records the outcome.
 func (m *Manager) part(ctx context.Context, rec *Record, p *Part) {
-	sub := rec.SubmissionID
+	jobID := rec.JobID
 	set := func(status, msg string, summary []string) {
 		m.mu.Lock()
 		p.Status, p.Message, p.UpdatedAt = status, msg, now()
 		if summary != nil {
 			p.Summary = summary
 		}
-		m.save(rec)
+		m.saveLocked(rec)
 		m.mu.Unlock()
+		m.flush(jobID)
 	}
 	where := orDefault(p.VMName, "the VM")
 	if p.ResourceGroup != "" {
@@ -599,43 +623,29 @@ func (m *Manager) part(ctx context.Context, rec *Record, p *Part) {
 	if p.Role == "data-provider" && p.Username == "" {
 		reason := "cannot tell which provider this VM (" + p.StateKey + ") belongs to; delete it by hand"
 		set(StatusFailed, reason, nil)
-		m.panelPart(sub, p, "error", reason)
+		m.panelPart(jobID, p, "error", reason)
 		return
 	}
 	set(StatusDeleting, "", nil)
-	m.panelPart(sub, p, "running", "Deleting "+where+"…")
+	m.panelPart(jobID, p, "running", "Deleting "+where+"…")
 
-	summary, err := m.destroy(ctx, sub, p, false)
-	notifyProvider := p.Role == "data-provider"
+	summary, err := m.destroy(ctx, jobID, p, false)
 	switch {
 	case err == nil:
 		set(StatusDeleted, "", summary)
-		m.panelPart(sub, p, "ok", "Deleted "+orDefault(p.VMName, "the VM")+" and its disk, network and IP"+inGroup(p.ResourceGroup))
-		if notifyProvider {
-			m.notify(sub, p.Username, govclient.TeardownDone, "Your FL client VM for this session was deleted.")
-		}
+		m.panelPart(jobID, p, "ok", "Deleted "+orDefault(p.VMName, "the VM")+" and its disk, network and IP"+inGroup(p.ResourceGroup))
 	case errors.Is(err, infraclient.ErrDryRun):
 		set(StatusSkipped, "dry-run mode: VMs are never torn down", summary)
 	case errors.Is(err, infraclient.ErrTokenNeeded) && p.Role == "data-provider":
 		msg := strings.TrimPrefix(err.Error(), infraclient.CodeTokenNeeded+": ")
 		set(StatusNeedsToken, msg, summary)
-		m.panelPart(sub, p, "running", "Waiting for "+p.Username+" to paste a fresh Azure token")
-		m.notify(sub, p.Username, govclient.TeardownTokenNeeded,
-			"Paste a fresh Azure token so your FL client VM can be deleted ("+msg+").")
+		m.panelPart(jobID, p, "running", "Waiting for "+p.Username+" to paste a fresh Azure token")
 	default:
-		reason := shortReason(err)
-		if m.PlainReasons {
-			reason = "It could not be deleted yet. The platform keeps trying by itself."
-		}
+		// The infra manager's own text goes to the log only.
+		reason := "It could not be deleted yet. The platform keeps trying by itself."
 		set(StatusFailed, reason, summary)
-		m.panelPart(sub, p, "error", reason)
-		log.Printf("[teardown] %s: %s: %v", sub, p.StateKey, err)
-		if notifyProvider {
-			m.notify(sub, p.Username, govclient.TeardownFailed, "Your FL client VM could not be deleted: "+reason)
-		}
-		if p.Role == "user" {
-			m.notify(sub, "", govclient.TeardownSessionFailed, "The session's server VM could not be deleted: "+reason)
-		}
+		m.panelPart(jobID, p, "error", reason)
+		log.Printf("[teardown] %s: %s: %v", jobID, p.StateKey, err)
 	}
 }
 
@@ -646,39 +656,9 @@ func orUnknown(s string) string {
 	return s
 }
 
-// shortReason keeps an error to one readable line for a notification.
-func shortReason(err error) string {
-	msg := err.Error()
-	// terraform's own "Error: ..." line says more than the exit status.
-	if i := strings.Index(msg, "Error: "); i >= 0 {
-		msg = msg[i:]
-	}
-	if i := strings.IndexByte(msg, '\n'); i >= 0 {
-		msg = msg[:i]
-	}
-	if len(msg) > 300 {
-		msg = msg[:300] + "…"
-	}
-	return msg
-}
-
 func (m *Manager) progress(line string) {
 	if m.o.Progress != nil {
 		m.o.Progress(line)
-	}
-}
-
-// notify is best effort: errors are logged, never returned.
-func (m *Manager) notify(sub, provider, kind, msg string) {
-	if m.o.Gov == nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	if err := m.o.Gov.TeardownNotify(ctx, govclient.TeardownNotice{
-		SubmissionID: sub, ProviderUsername: provider, Kind: kind, Message: msg,
-	}); err != nil {
-		log.Printf("[teardown] %s: notify gov_layer (%s, %q): %v", sub, kind, provider, err)
 	}
 }
 
@@ -689,10 +669,10 @@ type PlanPart struct {
 	Err     error
 }
 
-// Plan shows what tearing the submission down would delete, deleting nothing
+// Plan shows what tearing the job down would delete, deleting nothing
 // and writing no record.
-func (m *Manager) Plan(ctx context.Context, submissionID string) ([]PlanPart, error) {
-	rec := &Record{SubmissionID: submissionID}
+func (m *Manager) Plan(ctx context.Context, jobID string) ([]PlanPart, error) {
+	rec := &Record{JobID: jobID}
 	if err := m.discover(ctx, rec); err != nil {
 		return nil, err
 	}
@@ -704,7 +684,7 @@ func (m *Manager) Plan(ctx context.Context, submissionID string) ([]PlanPart, er
 		case p.Role == "data-provider" && p.Username == "":
 			pp.Err = errors.New("unknown provider for this VM")
 		default:
-			pp.Summary, pp.Err = m.destroy(ctx, submissionID, p, true)
+			pp.Summary, pp.Err = m.destroy(ctx, jobID, p, true)
 		}
 		out = append(out, pp)
 	}

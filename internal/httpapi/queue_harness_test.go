@@ -1,6 +1,6 @@
 package httpapi
 
-// The in-process world of the queue-mode tests: the real Server, with stubs
+// The in-process world of the whole-session tests: the real Server, with stubs
 // for Keycloak, gov_layer, the infra manager, ssh and the session gateway.
 // Nothing here talks to Azure, RabbitMQ or a VM.
 
@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math/big"
 	"net"
 	"net/http"
@@ -43,6 +44,7 @@ import (
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/flqueue"
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/gatewayca"
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/gwtoken"
+	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/memdb"
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/vmsession"
 )
 
@@ -79,7 +81,10 @@ case "$remote" in
 esac
 `
 
-var sharedDir string // the gateway CA and signing key, generated once
+var sharedDir string // the fake ssh and other binaries, made once
+
+// sharedKeys are the gateway CA and signing key, generated once.
+var sharedKeys = memdb.New()
 
 func TestMain(m *testing.M) {
 	dir, err := os.MkdirTemp("", "p3dx-queue-test-")
@@ -91,9 +96,9 @@ func TestMain(m *testing.M) {
 	must(os.MkdirAll(bin, 0o755))
 	must(os.WriteFile(filepath.Join(bin, "ssh"), []byte(fakeSSH), 0o755))
 	must(os.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH")))
-	_, err = gatewayca.LoadOrCreate(filepath.Join(dir, "ca.key"), filepath.Join(dir, "ca.pem"), filepath.Join(dir, "certs"))
+	_, err = gatewayca.LoadOrCreate(context.Background(), sharedKeys)
 	must(err)
-	_, err = gwtoken.LoadOrCreate(filepath.Join(dir, "gateway-signing.key"), "unused")
+	_, err = gwtoken.LoadOrCreate(context.Background(), sharedKeys, "unused")
 	must(err)
 	code := m.Run()
 	_ = os.RemoveAll(dir)
@@ -455,6 +460,18 @@ func (g *fakeGateway) settings() (issuer, jwksURL string) {
 	return value("KEYCLOAK_ISSUER"), value("KEYCLOAK_JWKS_URL")
 }
 
+func realmRoles(claims jwt.MapClaims) []string {
+	ra, _ := claims["realm_access"].(map[string]any)
+	list, _ := ra["roles"].([]any)
+	roles := make([]string, 0, len(list))
+	for _, v := range list {
+		if s, ok := v.(string); ok {
+			roles = append(roles, s)
+		}
+	}
+	return roles
+}
+
 // verify checks a token the way the real gateway does: RS256 by a key of the
 // configured JWKS, the issuer, the client and the role.
 func (g *fakeGateway) verify(token, azp, role string) (jwt.MapClaims, error) {
@@ -638,6 +655,8 @@ type world struct {
 	infra *fakeInfra
 	gw    *fakeGateway
 	cfg   *config.Config
+	db    *memdb.DB // the orchestrator's database, kept across restarts
+	real  Database  // used instead of db when set
 
 	front   *httptest.Server // the orchestrator's address, also across restarts
 	handler atomic.Pointer[http.Handler]
@@ -652,7 +671,7 @@ func newWorld(t *testing.T) *world {
 	t.Helper()
 	root := t.TempDir()
 	w := &world{t: t, root: root, vms: filepath.Join(root, "vms"), infra: newFakeInfra(),
-		gov: &fakeGov{stop: map[string]bool{}, ended: map[string]bool{}, unknown: map[string]bool{}}}
+		db: newDB(), gov: &fakeGov{stop: map[string]bool{}, ended: map[string]bool{}, unknown: map[string]bool{}}}
 	must(os.MkdirAll(filepath.Join(w.vms, "checkpoints"), 0o755))
 
 	jwks := jwksServer(t)
@@ -673,28 +692,28 @@ func newWorld(t *testing.T) *world {
 	w.front = httptest.NewServer(http.HandlerFunc(w.serve))
 	t.Cleanup(w.front.Close)
 
-	signing, err := os.ReadFile(filepath.Join(sharedDir, "gateway-signing.key"))
-	must(err)
-	must(os.MkdirAll(filepath.Join(root, "fl-jobs"), 0o700))
-	must(os.WriteFile(filepath.Join(root, "fl-jobs", "gateway-signing.key"), signing, 0o600))
-
 	w.cfg = &config.Config{
 		KeycloakBaseURL: kc.URL, KeycloakRealm: realm,
-		KeycloakClientID: "p3dx-fl-orchestrator", KeycloakClientSecret: keycloakSecret, FlotillaVMClientID: "flotilla-vm",
+		KeycloakClientID: "p3dx-fl-orchestrator", KeycloakClientSecret: keycloakSecret,
 		InfraManagerURL: infra.URL, InfraManagerKey: infraKey,
-		ServiceRoot: root, FLOutputStateDir: filepath.Join(root, "fl-owner"), TeardownStateDir: filepath.Join(root, "teardown"),
-		GatewayCAKeyPath: filepath.Join(sharedDir, "ca.key"), GatewayCACertPath: filepath.Join(sharedDir, "ca.pem"),
-		GatewayCertRecordsDir: filepath.Join(root, "certs"),
-		GovLayerURL:           gov.URL + "/api/v1", AAAURL: gov.URL, AAAPublicURL: w.front.URL,
+		Port:        "test-" + filepath.Base(filepath.Dir(root)),
+		GovLayerURL: gov.URL + "/api/v1", AAAPublicURL: w.front.URL,
 		GatewayDir: "/etc/flotilla-gateway", SidecarDir: "/etc/flotilla-sidecar", VMFlotillaDir: "flotilla",
 		GatewayRESTPort: w.gw.port, SSHUser: w.vms, SSHPort: "22",
 		VMCredentialClaimTTL: time.Hour, OwnerWaitTimeout: time.Minute, GatewayReadyTimeout: 5 * time.Second,
-		AutoTeardown: true, RunRetention: time.Hour,
-		RMQURL: "amqp://orch:" + rmqPassword + "@127.0.0.1:1/", RMQQueue: "fl-request",
-		JobsDir: filepath.Join(root, "fl-jobs"), OutputDir: filepath.Join(root, "fl-output"),
+		RunRetention: time.Hour,
+		RMQURL:       "amqp://orch:" + rmqPassword + "@127.0.0.1:1/", RMQQueue: "fl-request",
 		TokenWait: 20 * time.Second, JoinWait: 20 * time.Second, ReportInterval: 100 * time.Millisecond,
 	}
+	t.Cleanup(func() { _ = os.RemoveAll(w.cfg.TempDir()) })
 	return w
+}
+
+// newDB is an empty database that already has the shared keys.
+func newDB() *memdb.DB {
+	db := memdb.New()
+	sharedKeys.Do(func(s *memdb.DB) { maps.Copy(db.Keys, s.Keys) })
+	return db
 }
 
 // startGateway serves the session gateway with whatever certificate the
@@ -754,16 +773,20 @@ func (w *world) serve(rw http.ResponseWriter, r *http.Request) {
 	_, _ = rw.Write(rec.Body.Bytes())
 }
 
-// boot starts the orchestrator (again) on the world's directories.
+// boot starts the orchestrator (again) on the world's database.
 func (w *world) boot() *world {
 	w.t.Helper()
-	srv := New(w.cfg)
+	var db Database = w.db
+	if w.real != nil {
+		db = w.real
+	}
+	srv := New(w.cfg, db)
 	srv.infra.PollInterval = 20 * time.Millisecond
 	srv.flow.SetWaits(w.cfg.JoinWait, 30*time.Millisecond, 30*time.Millisecond)
 	waits := &srv.runner.Waits
 	waits.TokenPoll, waits.ReportRetry, waits.ReportTimeout = 30*time.Millisecond, 50*time.Millisecond, 3*time.Second
 	waits.OutputRetry, waits.Cleanup, waits.CreationRetry = 20*time.Millisecond, 30*time.Millisecond, 30*time.Millisecond
-	waits.Leftover = 20 * time.Millisecond
+	waits.Leftover, waits.SaveRetry = 20*time.Millisecond, 20*time.Millisecond
 	if w.tune != nil {
 		w.tune(srv)
 	}
@@ -912,7 +935,7 @@ func (w *world) describe() string {
 	var b strings.Builder
 	for _, job := range w.srv.jobs.All() {
 		fmt.Fprintf(&b, "job %s result=%q message=%q started=%t\n", job.JobID, job.Result, job.Message, job.Started)
-		for _, run := range w.srv.store.SubmissionRuns(job.JobID) {
+		for _, run := range w.srv.store.JobRuns(job.JobID) {
 			snap, _ := w.srv.store.Get(run.Token)
 			for _, e := range snap.Events {
 				fmt.Fprintf(&b, "  %s: %s %s %s\n", run.Username, e.Step, e.Status, e.Message)
@@ -949,7 +972,7 @@ func (w *world) finished(id string) govReport {
 
 // event reports whether username's run of the job has a matching event.
 func (w *world) event(id, username, role, step, status, message string) bool {
-	for _, run := range w.srv.store.SubmissionRuns(id) {
+	for _, run := range w.srv.store.JobRuns(id) {
 		if run.Username == username && run.Role == role {
 			snap, _ := w.srv.store.Get(run.Token)
 			return slices.ContainsFunc(snap.Events, func(e vmsession.Event) bool {
@@ -962,26 +985,13 @@ func (w *world) event(id, username, role, step, status, message string) bool {
 
 // panelsSay reports whether any panel of the job holds the text.
 func (w *world) panelsSay(id, text string) bool {
-	for _, run := range w.srv.store.SubmissionRuns(id) {
+	for _, run := range w.srv.store.JobRuns(id) {
 		snap, _ := w.srv.store.Get(run.Token)
 		if slices.ContainsFunc(snap.Events, func(e vmsession.Event) bool { return strings.Contains(e.Message, text) }) {
 			return true
 		}
 	}
 	return false
-}
-
-// rewrite changes a saved JSON file, as a kill at the wrong moment leaves it.
-func (w *world) rewrite(path string, change func(map[string]any)) {
-	w.t.Helper()
-	b, err := os.ReadFile(path)
-	must(err)
-	var saved map[string]any
-	must(json.Unmarshal(b, &saved))
-	change(saved)
-	b, err = json.Marshal(saved)
-	must(err)
-	must(os.WriteFile(path, b, 0o600))
 }
 
 func userToken(t *testing.T, name string) string {
@@ -1013,7 +1023,7 @@ func (w *world) request(name, method, path string, body any) (int, map[string]an
 // runs is GET vm-provisioning/runs as name sees it.
 func (w *world) runs(name, id string) []map[string]any {
 	w.t.Helper()
-	code, out, raw := w.request(name, "GET", "/p3dx/vm-provisioning/runs?submissionId="+id, nil)
+	code, out, raw := w.request(name, "GET", "/p3dx/vm-provisioning/runs?jobId="+id, nil)
 	if code != 200 {
 		w.t.Fatalf("runs: %d %s", code, raw)
 	}

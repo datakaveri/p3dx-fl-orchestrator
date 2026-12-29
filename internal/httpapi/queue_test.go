@@ -18,11 +18,10 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/golang-jwt/jwt/v5"
 
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/floutput"
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/flqueue"
-	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/vmsession"
+	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/memdb"
 )
 
 func quietLog() *log.Logger { return log.New(io.Discard, "", 0) }
@@ -33,11 +32,11 @@ func TestQueueFullSession(t *testing.T) {
 	const job = "job-1760000000001-aaaaaaaaa"
 	var early []string
 	w.infra.onDestroy = func(owner string) {
-		// VMs go only once the result is on disk and the report was tried.
+		// VMs go only once the result is saved and the report was tried.
 		if len(w.gov.finals(job)) == 0 {
 			early = append(early, "no final report before destroying "+owner)
 		}
-		if _, err := os.Stat(filepath.Join(w.cfg.OutputDir, job, "metrics.json")); err != nil {
+		if r, err := w.db.LoadResult(context.Background(), job, false); err != nil || r == nil {
 			early = append(early, "no saved result before destroying "+owner)
 		}
 	}
@@ -58,20 +57,23 @@ func TestQueueFullSession(t *testing.T) {
 
 	w.wait("training", func() bool { return w.gov.said(job, "Training: round 2 of 3") })
 	// A running session is nobody's to take apart by hand.
-	code, out, _ := w.request("carol", "POST", "/p3dx/vm-provisioning/teardown", j{"submissionId": job})
+	code, out, _ := w.request("carol", "POST", "/p3dx/vm-provisioning/teardown", j{"jobId": job})
 	if code != http.StatusConflict || out["error"] != "SESSION_RUNNING" {
 		t.Fatalf("teardown of a running session: %d %v", code, out)
 	}
-	// Nor under another id that leads to the same VM name.
-	operator := mint(t, jwt.MapClaims{"preferred_username": "op", "realm_access": map[string]any{"roles": []any{"fl-orchestrator"}}})
-	for _, id := range []string{"1aaaaaaaaa", "gov-1AAAAAAAAA", "job-9-1aaaaaaaaa"} {
-		req, _ := http.NewRequest("POST", w.front.URL+"/p3dx/vm-provisioning/teardown", strings.NewReader(`{"submissionId":"`+id+`"}`))
-		req.Header.Set("Authorization", "Bearer "+operator)
-		resp, err := http.DefaultClient.Do(req)
-		must(err)
-		_ = resp.Body.Close()
-		if resp.StatusCode != http.StatusConflict {
-			t.Fatalf("teardown of %s, which has a running session's VM name: %d", id, resp.StatusCode)
+	// Nor under another id that leads to the same VM name: an earlier job of
+	// carol's here, which was refused.
+	const twin = "job-9-1aaaaaaaaa"
+	if got := w.deliver(twin, w.message(contractSpec{job: twin, contract: "c-happy"})); got != "ack" {
+		t.Fatalf("message settled %q, want ack", got)
+	}
+	code, out, _ = w.request("carol", "POST", "/p3dx/vm-provisioning/teardown", j{"jobId": twin})
+	if code != http.StatusConflict || out["error"] != "SESSION_RUNNING" {
+		t.Fatalf("teardown of %s, which has a running session's VM name: %d %v", twin, code, out)
+	}
+	for _, id := range []string{"job-1aaaaaaaaa", "JOB-1AAAAAAAAA", twin} {
+		if !w.srv.sessionRunning(id) {
+			t.Fatalf("%s has a running session's VM name", id)
 		}
 	}
 	close(hold)
@@ -129,7 +131,7 @@ func TestQueueFullSession(t *testing.T) {
 	if w.event(job, "alice", "data-provider", "Connecting to the session", "running", "gov_layer") {
 		t.Error("tried to tell gov_layer about a delivered credential")
 	}
-	if _, err := os.Stat(filepath.Join(w.cfg.FLOutputStateDir, job)); !os.IsNotExist(err) {
+	if _, key, _, _ := w.db.ServerAccess(context.Background(), job); key != nil {
 		t.Error("the server VM's SSH key was kept after the session")
 	}
 
@@ -189,7 +191,8 @@ func TestQueueFullSession(t *testing.T) {
 			t.Errorf("vm-token %s: %d %v, want 401 %s", c.id, code, got, c.want)
 		}
 	}
-	saved, _ := os.ReadFile(filepath.Join(w.cfg.JobsDir, job+".json"))
+	var saved []byte
+	w.db.Do(func(d *memdb.DB) { saved, _ = json.Marshal(d.Jobs[job]) })
 	if strings.Contains(string(saved), cred["offline_token"]) || !strings.Contains(string(saved), "credentialHash") {
 		t.Fatalf("saved job: %s", saved)
 	}
@@ -482,6 +485,69 @@ func TestQueueResultCannotBeSaved(t *testing.T) {
 	}
 	if tries() != 3 || slices.Min(triesAtDestroy) != 3 || len(w.infra.vms()) != 0 {
 		t.Fatalf("tries=%d at destroy=%v vms=%v", tries(), triesAtDestroy, w.infra.vms())
+	}
+}
+
+// The model is only on the server VM until it is saved, so a database that is
+// away for a while must not cost the session its result.
+func TestQueueResultOutlastsADatabaseOutage(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.db.Do(func(d *memdb.DB) { d.RefusedResults = 8 })
+	w.boot()
+	left := -1 // refusals still to come when the first VM was deleted
+	w.infra.onDestroy = func(string) {
+		if left < 0 {
+			w.db.Do(func(d *memdb.DB) { left = d.RefusedResults })
+		}
+	}
+	const job = "job-1760000000060-aaaaaaaaa"
+	w.send(contractSpec{job: job, contract: "c-outage"})
+	final := w.finished(job)
+	if final.Status != "completed" || final.Output == nil || left != 0 {
+		t.Fatalf("%+v, %d refusals left at the first deletion", final, left)
+	}
+	if code, _, _ := w.request("carol", "GET", "/p3dx/fl-output/"+job+"/download", nil); code != http.StatusOK {
+		t.Fatalf("download: %d", code)
+	}
+}
+
+// A certificate that is not on record is never used: securing the gateway
+// waits for the database, until the session is stopped.
+func TestQueueCertificateWaitsForTheDatabase(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.db.Do(func(d *memdb.DB) { d.RefusedCertificates = 2 })
+	w.boot()
+	const job = "job-1760000000062-aaaaaaaaa"
+	w.send(contractSpec{job: job, contract: "c-cert"})
+	if final := w.finished(job); final.Status != "completed" {
+		t.Fatalf("%+v", final)
+	}
+	refusals := func() (n int) { w.db.Do(func(d *memdb.DB) { n = d.RefusedCertificates }); return }
+	const many = 1 << 30
+	w.db.Do(func(d *memdb.DB) { d.RefusedCertificates = many })
+	const stopped = "job-1760000000063-aaaaaaaaa"
+	w.send(contractSpec{job: stopped, contract: "c-cert-stop"})
+	w.wait("a refused certificate", func() bool { return refusals() < many })
+	w.gov.set(func(g *fakeGov) { g.stop[stopped] = true })
+	if final := w.finished(stopped); final.Status != "failed" || !strings.Contains(final.Message, "withdrawn") || len(w.infra.vms()) != 0 {
+		t.Fatalf("%+v vms=%v", final, w.infra.vms())
+	}
+}
+
+// Not for ever: the VMs cost money.
+func TestQueueResultOutageHasAnEnd(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.db.Do(func(d *memdb.DB) { d.RefusedResults = 1 << 30 })
+	w.boot()
+	w.srv.runner.Waits.OutputStore = 200 * time.Millisecond
+	const job = "job-1760000000061-aaaaaaaaa"
+	w.send(contractSpec{job: job, contract: "c-outage-long"})
+	final := w.finished(job)
+	if final.Status != "failed" || final.Message != "Training finished, but the result could not be saved." || len(w.infra.vms()) != 0 {
+		t.Fatalf("%+v vms=%v", final, w.infra.vms())
 	}
 }
 
@@ -799,7 +865,7 @@ func TestQueueCleanupRunsAFailedDeletionAgain(t *testing.T) {
 	if w.panelsSay(job, "TERRAFORM_FAILED") || !w.panelsSay(job, "keeps trying by itself") {
 		t.Fatal(w.describe())
 	}
-	for _, run := range w.srv.store.SubmissionRuns(job) {
+	for _, run := range w.srv.store.JobRuns(job) {
 		steps := map[string]int{}
 		panel, _ := w.srv.store.Get(run.Token)
 		for _, e := range panel.Events {
@@ -849,13 +915,15 @@ func TestQueueCleanupTakesUpADeletionThatDied(t *testing.T) {
 	w.wait("bob's deletion to fail", func() bool { return w.infra.count("destroy-failed:bob") > 0 })
 	w.crash()
 	w.wait("the deletion to stop", func() bool { return !w.srv.teardown.Running(job) })
-	w.rewrite(filepath.Join(w.cfg.TeardownStateDir, job+".json"), func(rec map[string]any) {
-		rec["status"], rec["updatedAt"] = "running", "2026-01-01T00:00:00Z"
-		for _, p := range rec["parts"].([]any) {
-			if part := p.(map[string]any); part["username"] == "bob" {
-				part["status"] = "deleting"
+	w.db.Do(func(d *memdb.DB) {
+		rec := d.Teardowns[job]
+		rec.Status, rec.UpdatedAt = "running", "2026-01-01T00:00:00Z"
+		for _, p := range rec.Parts {
+			if p.Username == "bob" {
+				p.Status = "deleting"
 			}
 		}
+		d.Teardowns[job] = rec
 	})
 	w.infra.set(func(f *fakeInfra) { delete(f.destroyFail, "bob"); f.listDown = true })
 	w.boot()
@@ -894,7 +962,11 @@ func TestQueueRestartWhileAWaitingJobWasEnding(t *testing.T) {
 	w.deliver(job, body)
 	w.wait("bob to be asked", func() bool { return w.needs("bob", job) == "azure_token" })
 	w.crash()
-	w.rewrite(filepath.Join(w.cfg.JobsDir, job+".json"), func(saved map[string]any) { saved["stopping"] = true })
+	w.db.Do(func(d *memdb.DB) {
+		saved := d.Jobs[job]
+		saved.Stopping = true
+		d.Jobs[job] = saved
+	})
 	w.tokens("c-ending", time.Hour, "bob")
 	w.boot()
 	final := w.finished(job)
@@ -967,17 +1039,15 @@ func TestQueueBadMessages(t *testing.T) {
 		}
 	}
 
-	// A disk that cannot be written: the message goes back.
-	if os.Geteuid() != 0 {
-		must(os.Chmod(w.cfg.JobsDir, 0o500))
-		got := w.deliver(job, good)
-		must(os.Chmod(w.cfg.JobsDir, 0o700))
-		if got != "nack requeue=true" {
-			t.Fatalf("unsaved message settled %q", got)
-		}
-		if _, ok := w.srv.jobs.Get(job); ok {
-			t.Fatal("kept a job that was not saved")
-		}
+	// A database that is away: the message goes back.
+	w.db.SetDown(true)
+	got := w.deliver(job, good)
+	w.db.SetDown(false)
+	if got != "nack requeue=true" {
+		t.Fatalf("unsaved message settled %q", got)
+	}
+	if _, ok := w.srv.jobs.Get(job); ok {
+		t.Fatal("kept a job that was not saved")
 	}
 	if w.infra.count("create:") != 0 {
 		t.Fatal(w.infra.events())
@@ -1024,7 +1094,7 @@ func TestQueueNoSecretsAnywhere(t *testing.T) {
 	w.wait("the end", func() bool {
 		return len(w.gov.finals(job)) == 1 && w.infra.count("destroy:") == 2 && !w.srv.teardown.Running(job)
 	})
-	for _, path := range []string{"/p3dx/fl-output/" + job, "/p3dx/vm-provisioning/teardown?submissionId=" + job} {
+	for _, path := range []string{"/p3dx/fl-output/" + job, "/p3dx/vm-provisioning/teardown?jobId=" + job} {
 		w.request("carol", "GET", path, nil)
 	}
 	w.request("", "GET", "/p3dx/fl/gateway-keys", nil)
@@ -1047,24 +1117,31 @@ func TestQueueNoSecretsAnywhere(t *testing.T) {
 	}
 	ssh, _ := os.ReadFile(filepath.Join(w.vms, "ssh.log"))
 	places["ssh command lines"] = string(ssh)
-	signingKey := filepath.Join(w.cfg.JobsDir, "gateway-signing.key")
+	// What is kept in the clear: everything but the keys, which the real
+	// database encrypts (internal/postgres tests that).
+	w.db.Do(func(d *memdb.DB) {
+		b, err := json.Marshal([]any{d.Jobs, d.Runs, d.Teardowns, d.Certificates, d.Results})
+		must(err)
+		places["database"] = string(b)
+	})
 	_ = filepath.WalkDir(w.root, func(path string, d fs.DirEntry, err error) error {
 		switch {
 		case err != nil:
 			return err
 		case d.IsDir() && path == w.vms: // the VMs are where the secrets belong
 			return filepath.SkipDir
-		case d.IsDir() || path == signingKey:
+		case d.IsDir():
 			return nil
 		}
 		b, _ := os.ReadFile(path)
 		places[path] = string(b)
 		return nil
 	})
-	if info, err := os.Stat(signingKey); err != nil || info.Mode().Perm() != 0o600 {
-		t.Errorf("signing key: %v %v", info, err)
+	// Nothing is left of the key files ssh read.
+	if left, _ := os.ReadDir(w.cfg.TempDir()); len(left) != 0 {
+		t.Errorf("temporary files left: %v", left)
 	}
-	for _, want := range []string{"log", "stdout", "HTTP answers", filepath.Join(w.cfg.JobsDir, job+".json")} {
+	for _, want := range []string{"log", "stdout", "HTTP answers", "database"} {
 		if places[want] == "" {
 			t.Fatalf("nothing captured from %s", want)
 		}
@@ -1091,36 +1168,7 @@ func routes(t *testing.T, s *Server) []string {
 	return out
 }
 
-// Without FL_RMQ_URL nothing changes: the same routes, and no queue state.
-func TestRoutesWithoutQueueUnchanged(t *testing.T) {
-	s := newTestServer(t, internalKey)
-	want := []string{
-		"GET /p3dx/gateway-ca-cert", "GET /p3dx/vm-provisioning/private-key", "GET /p3dx/vm-provisioning/runs",
-		"GET /p3dx/vm-provisioning/stream", "GET /p3dx/vm-provisioning/teardown",
-		"POST /p3dx/fl-output/{submissionId}/collect", "POST /p3dx/internal/fl/teardown-retry",
-		"POST /p3dx/internal/register-expected-providers", "POST /p3dx/internal/vm-credentials",
-		"POST /p3dx/vm-provisioning/auto-create", "POST /p3dx/vm-provisioning/events",
-		"POST /p3dx/vm-provisioning/teardown", "POST /p3dx/vm-provisioning/token",
-	}
-	if got := routes(t, s); !slices.Equal(got, want) {
-		t.Fatalf("routes = %q", got)
-	}
-	if s.runner != nil || s.jobs != nil || s.keys != nil {
-		t.Fatal("queue mode is on without FL_RMQ_URL")
-	}
-	s.Start(context.Background()) // a no-op
-	s.store.CreateRun(runInfo("alice"))
-	_, out := do(t, s.Handler(), "GET", "/p3dx/vm-provisioning/runs",
-		map[string]string{"Authorization": "Bearer " + userToken(t, "alice")}, nil)
-	run := out["runs"].([]any)[0].(map[string]any)
-	for _, key := range []string{"contractId", "needs", "needsMessage"} {
-		if _, ok := run[key]; ok {
-			t.Errorf("run has %q", key)
-		}
-	}
-}
-
-func TestRoutesInQueueMode(t *testing.T) {
+func TestRoutes(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t).boot()
 	want := []string{
@@ -1138,7 +1186,8 @@ func TestRoutesInQueueMode(t *testing.T) {
 			t.Errorf("%s: %d", path, code)
 		}
 	}
-	for _, path := range []string{"/p3dx/internal/vm-credentials", "/p3dx/internal/register-expected-providers"} {
+	for _, path := range []string{"/p3dx/internal/vm-credentials", "/p3dx/internal/register-expected-providers",
+		"/p3dx/internal/fl/teardown-retry", "/p3dx/fl-output/job-1-x/collect"} {
 		if code, _, _ := w.request("", "POST", path, j{}); code != 404 {
 			t.Errorf("%s: %d", path, code)
 		}
@@ -1165,6 +1214,34 @@ func (s *syncBuffer) String() string {
 	return s.b.String()
 }
 
-func runInfo(name string) vmsession.RunInfo {
-	return vmsession.RunInfo{Username: name, Role: "user"}
+// No VM is made before it is on record that there may be some: the session
+// waits for the database, and client VMs' tokens are answered meanwhile.
+func TestQueueNoVMsUntilTheStartIsSaved(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t).boot()
+	const job = "job-1760000000050-aaaaaaaaa"
+	body := w.message(contractSpec{job: job, contract: "c-wait"})
+	w.tokens("c-wait", time.Hour, "alice")
+	if got := w.deliver(job, body); got != "ack" {
+		t.Fatal(got)
+	}
+	w.wait("bob to be asked", func() bool { return w.needs("bob", job) == "azure_token" })
+	w.db.FailJobSaves(true)
+	w.tokens("c-wait", time.Hour, "bob")
+	w.wait("the start", func() bool { return w.job(job).Started })
+	time.Sleep(300 * time.Millisecond)
+	if n := w.infra.count("create:"); n != 0 {
+		t.Fatalf("%d VMs made while the start was not saved", n)
+	}
+	code, out, _ := w.request("", "POST", "/p3dx/fl/vm-token", j{"credential_id": job + ".uid-alice", "offline_token": "guess"})
+	if code != http.StatusUnauthorized || out["error"] != "UNKNOWN_CREDENTIAL" {
+		t.Fatalf("vm-token while the job cannot be saved: %d %v", code, out)
+	}
+	if len(w.runs("carol", job)) != 1 {
+		t.Fatal("the panels stopped answering")
+	}
+	w.db.FailJobSaves(false)
+	if final := w.finished(job); final.Status != "completed" {
+		t.Fatalf("%+v %s", final, w.describe())
+	}
 }

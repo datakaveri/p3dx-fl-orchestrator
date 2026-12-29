@@ -5,8 +5,6 @@ import (
 	"math"
 	"strings"
 	"testing"
-
-	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/govclient"
 )
 
 func mustJSON(t *testing.T, v any) string {
@@ -27,12 +25,12 @@ func TestSessionConfigForRequiresFLConfig(t *testing.T) {
 func TestSessionConfigForOverrides(t *testing.T) {
 	before := mustJSON(t, flotillaQuicksetupConfig)
 	for _, tc := range []struct {
-		fl      govclient.FLRunConfig
+		fl      FLRunConfig
 		timeout float64
 	}{
-		{govclient.FLRunConfig{NumRounds: 3, LocalEpochs: 2, LearningRate: 0.001, BatchSize: 16}, 300},
-		{govclient.FLRunConfig{NumRounds: 100, LocalEpochs: 5, LearningRate: 1, BatchSize: 1024}, 500},
-		{govclient.FLRunConfig{NumRounds: 1, LocalEpochs: 1, LearningRate: 1e-6, BatchSize: 1}, 300},
+		{FLRunConfig{NumRounds: 3, LocalEpochs: 2, LearningRate: 0.001, BatchSize: 16}, 300},
+		{FLRunConfig{NumRounds: 100, LocalEpochs: 5, LearningRate: 1, BatchSize: 1024}, 500},
+		{FLRunConfig{NumRounds: 1, LocalEpochs: 1, LearningRate: 1e-6, BatchSize: 1}, 300},
 	} {
 		cfg, err := sessionConfigFor(&tc.fl)
 		if err != nil {
@@ -69,23 +67,23 @@ func TestSessionConfigForOverrides(t *testing.T) {
 }
 
 func TestSessionConfigForRejectsOutOfRange(t *testing.T) {
-	ok := govclient.FLRunConfig{NumRounds: 3, LocalEpochs: 2, LearningRate: 0.001, BatchSize: 16}
+	ok := FLRunConfig{NumRounds: 3, LocalEpochs: 2, LearningRate: 0.001, BatchSize: 16}
 	before := mustJSON(t, flotillaQuicksetupConfig)
 	for _, tc := range []struct {
 		name  string
-		edit  func(*govclient.FLRunConfig)
+		edit  func(*FLRunConfig)
 		field string
 	}{
-		{"rounds 0", func(f *govclient.FLRunConfig) { f.NumRounds = 0 }, "num_rounds"},
-		{"rounds 101", func(f *govclient.FLRunConfig) { f.NumRounds = 101 }, "num_rounds"},
-		{"epochs 0", func(f *govclient.FLRunConfig) { f.LocalEpochs = 0 }, "local_epochs"},
-		{"epochs 6", func(f *govclient.FLRunConfig) { f.LocalEpochs = 6 }, "local_epochs"},
-		{"lr 0", func(f *govclient.FLRunConfig) { f.LearningRate = 0 }, "learning_rate"},
-		{"lr negative", func(f *govclient.FLRunConfig) { f.LearningRate = -0.1 }, "learning_rate"},
-		{"lr 1.5", func(f *govclient.FLRunConfig) { f.LearningRate = 1.5 }, "learning_rate"},
-		{"lr NaN", func(f *govclient.FLRunConfig) { f.LearningRate = math.NaN() }, "learning_rate"},
-		{"batch 0", func(f *govclient.FLRunConfig) { f.BatchSize = 0 }, "batch_size"},
-		{"batch 1025", func(f *govclient.FLRunConfig) { f.BatchSize = 1025 }, "batch_size"},
+		{"rounds 0", func(f *FLRunConfig) { f.NumRounds = 0 }, "num_rounds"},
+		{"rounds 101", func(f *FLRunConfig) { f.NumRounds = 101 }, "num_rounds"},
+		{"epochs 0", func(f *FLRunConfig) { f.LocalEpochs = 0 }, "local_epochs"},
+		{"epochs 6", func(f *FLRunConfig) { f.LocalEpochs = 6 }, "local_epochs"},
+		{"lr 0", func(f *FLRunConfig) { f.LearningRate = 0 }, "learning_rate"},
+		{"lr negative", func(f *FLRunConfig) { f.LearningRate = -0.1 }, "learning_rate"},
+		{"lr 1.5", func(f *FLRunConfig) { f.LearningRate = 1.5 }, "learning_rate"},
+		{"lr NaN", func(f *FLRunConfig) { f.LearningRate = math.NaN() }, "learning_rate"},
+		{"batch 0", func(f *FLRunConfig) { f.BatchSize = 0 }, "batch_size"},
+		{"batch 1025", func(f *FLRunConfig) { f.BatchSize = 1025 }, "batch_size"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fl := ok

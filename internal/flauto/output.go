@@ -1,29 +1,26 @@
 package flauto
 
-// FL session output collection: once a session finishes (or when the output
-// owner asks for it), pull the final global model and the per-round metrics
-// off the server VM and push them to gov_layer, which stores and serves them.
+// FL session output: once a session finishes, the final global model and the
+// per-round metrics are read off the server VM for the caller to store
+// (internal/floutput).
 //
 //   - metrics: GET /query_past on the session gateway (service token, TLS
 //     pinned to the orchestrator's gateway CA);
 //   - model:   the highest-round model_<sid>_round_<N>.<ext> in the VM's
-//     deployment/checkpoints, read over SSH;
-//   - upload:  POST {GovLayerURL}/fl-output/{submissionID}, multipart
-//     (metrics, round, model), streamed — the model is never held in memory.
+//     deployment/checkpoints, read over SSH.
 //
-// The orchestrator keeps no copy of the output. To reach the server VM after
-// a restart, SaveOwnerAccess keeps that VM's SSH key, known_hosts and IP
-// under OutputConfig.StateDir (only for the output-owner VM).
+// To reach the server VM after a restart, SaveOwnerAccess keeps that VM's SSH
+// key, known_hosts and IP in OutputConfig.Access (only for the output-owner
+// VM). ssh reads key files, so fetching puts short-lived copies in
+// OutputConfig.TempDir.
 
 import (
 	"context"
 	"crypto/x509"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log"
-	"mime/multipart"
 	"net/http"
 	"net/url"
 	"os"
@@ -38,201 +35,111 @@ import (
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/postapply"
 )
 
-// OutputConfig is what output collection needs beyond the Manager's own
-// gateway settings. A zero StateDir disables keeping the owner VM's SSH key.
+// AccessStore is where the server VMs' SSH access is kept.
+type AccessStore interface {
+	SaveServerAccess(ctx context.Context, jobID, ip string, key, knownHosts []byte) error
+	// ServerAccess returns a nil key when the job has none saved.
+	ServerAccess(ctx context.Context, jobID string) (ip string, key, knownHosts []byte, err error)
+	DeleteServerAccess(ctx context.Context, jobID string) error
+}
+
+// OutputConfig is what fetching the output needs beyond the Manager's own
+// gateway settings. A nil Access disables keeping the owner VM's SSH key.
 type OutputConfig struct {
-	GovLayerURL     string // e.g. http://localhost:8083/api/v1
-	VMFlotillaDir   string // VM_FLOTILLA_DIR (relative to the VM user's home, or absolute)
-	SSHUser         string
-	SSHPort         string
-	StateDir        string // per-submission owner-VM access: <StateDir>/<sid>/{id_ed25519,known_hosts,owner.json}
-	VMRegistryToken string // X-VM-Registry-Token for gov_layer's /vm-registry (empty: not sent)
+	VMFlotillaDir string // VM_FLOTILLA_DIR (relative to the VM user's home, or absolute)
+	SSHUser       string
+	SSHPort       string
+	Access        AccessStore
+	TempDir       string // for the key files ssh reads
 	// GatewayCAPEM is the orchestrator's gateway CA certificate (gatewayca),
 	// which signs every session gateway's certificate: the fallback trust
 	// root when a session's CA is not in memory (e.g. after a restart).
 	GatewayCAPEM []byte
 }
 
-// sshRunner is the part of postapply.SSHTarget collection uses (stubbed in tests).
+// ownerAccess is how one session's server VM is reached.
+type ownerAccess struct {
+	ip              string
+	key, knownHosts []byte
+}
+
+// sshRunner is the part of postapply.SSHTarget fetching uses (stubbed in tests).
 type sshRunner interface {
 	Run(remote string, stdin []byte) (string, error)
 	Stream(remote string, w io.Writer) error
 }
 
-// ErrCollectInFlight is returned when a collection for the submission is
-// already running.
-var ErrCollectInFlight = errors.New("output collection already in progress")
-
 const (
 	ownerKeyFile        = "id_ed25519"
 	ownerKnownHostsFile = "known_hosts"
-	ownerInfoFile       = "owner.json"
 )
 
-// ConfigureOutput sets what output collection needs; call once at startup.
-func (m *Manager) ConfigureOutput(cfg OutputConfig) {
-	cfg.GovLayerURL = strings.TrimRight(cfg.GovLayerURL, "/")
-	m.out = cfg
-}
+// ConfigureOutput sets what fetching the output needs; call once at startup.
+func (m *Manager) ConfigureOutput(cfg OutputConfig) { m.out = cfg }
 
-func fileSID(submissionID string) string { return nonAlnum.ReplaceAllString(submissionID, "_") }
+func fileSID(jobID string) string { return nonAlnum.ReplaceAllString(jobID, "_") }
 
-// SaveOwnerAccess keeps a copy of the output-owner VM's SSH private key
-// (0600), its known_hosts and its IP, so output can still be collected after
-// the provisioning run's temp dir is gone or the orchestrator restarts.
-func (m *Manager) SaveOwnerAccess(submissionID, ip, keyPath, knownHostsPath string) error {
-	if m.out.StateDir == "" || submissionID == "" {
+// SaveOwnerAccess keeps a copy of the output-owner VM's SSH private key,
+// its known_hosts and its IP, so output can still be fetched after the
+// provisioning run's temp dir is gone or the orchestrator restarts.
+func (m *Manager) SaveOwnerAccess(jobID, ip, keyPath, knownHostsPath string) error {
+	if m.out.Access == nil || jobID == "" {
 		return nil
 	}
 	key, err := os.ReadFile(keyPath)
 	if err != nil {
 		return fmt.Errorf("read SSH key: %w", err)
 	}
-	if err := os.MkdirAll(m.out.StateDir, 0o700); err != nil {
-		return err
-	}
-	// The state dir may sit inside the repo checkout: keep it out of git.
-	ignore := filepath.Join(m.out.StateDir, ".gitignore")
-	if _, err := os.Stat(ignore); os.IsNotExist(err) {
-		_ = os.WriteFile(ignore, []byte("*\n"), 0o600)
-	}
-	dir := filepath.Join(m.out.StateDir, fileSID(submissionID))
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	if err := writeFileAtomic(filepath.Join(dir, ownerKeyFile), key, 0o600); err != nil {
-		return err
-	}
-	if kh, err := os.ReadFile(knownHostsPath); err == nil {
-		_ = writeFileAtomic(filepath.Join(dir, ownerKnownHostsFile), kh, 0o600)
-	}
-	info, _ := json.Marshal(map[string]string{"submission_id": submissionID, "ip": ip})
-	return writeFileAtomic(filepath.Join(dir, ownerInfoFile), info, 0o600)
-}
-
-func writeFileAtomic(dst string, b []byte, mode os.FileMode) error {
-	tmp, err := os.CreateTemp(filepath.Dir(dst), ".tmp-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmp.Name())
-	if _, err := tmp.Write(b); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Chmod(mode); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmp.Name(), dst)
-}
-
-// StartCollectOutput runs collectOutput in the background. It returns false
-// (and starts nothing) if a collection for this submission is in flight.
-func (m *Manager) StartCollectOutput(submissionID string) bool {
-	if !m.beginCollect(submissionID) {
-		return false
-	}
-	go func() {
-		defer m.endCollect(submissionID)
-		if err := m.doCollect(submissionID); err != nil {
-			log.Printf("[flauto] submission %s: output collection failed: %v", submissionID, err)
-		}
-	}()
-	return true
-}
-
-// collectOutput pulls the session's metrics and final model off the server
-// VM and uploads them to gov_layer. Idempotent; one run per submission at a
-// time (ErrCollectInFlight otherwise).
-func (m *Manager) collectOutput(submissionID string) error {
-	if !m.beginCollect(submissionID) {
-		return ErrCollectInFlight
-	}
-	defer m.endCollect(submissionID)
-	return m.doCollect(submissionID)
-}
-
-func (m *Manager) beginCollect(id string) bool {
-	m.collectMu.Lock()
-	defer m.collectMu.Unlock()
-	if m.collecting == nil {
-		m.collecting = make(map[string]bool)
-	}
-	if m.collecting[id] {
-		return false
-	}
-	m.collecting[id] = true
-	return true
-}
-
-func (m *Manager) endCollect(id string) {
-	m.collectMu.Lock()
-	delete(m.collecting, id)
-	m.collectMu.Unlock()
-}
-
-func (m *Manager) lookup(submissionID string) *submissionState {
+	kh, _ := os.ReadFile(knownHostsPath)
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.submissions[submissionID]
-}
-
-func (m *Manager) doCollect(submissionID string) error {
-	s := m.lookup(submissionID)
-	emit := func(status, msg string) {
-		if s != nil {
-			m.emit(s, "Collecting output", status, msg)
-		}
-	}
-	emit("running", "Collecting the session's metrics and final model from the server VM")
-	msg, err := m.collect(submissionID, s)
-	if err != nil {
-		emit("error", "Could not collect the session output: "+err.Error())
-		return err
-	}
-	emit("ok", msg)
-	log.Printf("[flauto] submission %s: %s", submissionID, msg)
+	m.access[jobID] = ownerAccess{ip: ip, key: key, knownHosts: kh}
+	m.mu.Unlock()
+	m.saveAccess(jobID)
 	return nil
 }
 
-func (m *Manager) collect(submissionID string, s *submissionState) (string, error) {
-	if m.out.GovLayerURL == "" {
-		return "", fmt.Errorf("output collection is not configured (no gov_layer URL)")
-	}
-	sid := fileSID(submissionID)
+// saveAccess keeps what memory holds of the job's access, or deletes it when
+// memory holds none. A save that fails is tried again until it works.
+func (m *Manager) saveAccess(jobID string) {
+	_ = m.saver.Save("server access "+jobID, func() error {
+		m.mu.Lock()
+		a, ok := m.access[jobID]
+		m.mu.Unlock()
+		if !ok {
+			return m.out.Access.DeleteServerAccess(context.Background(), jobID)
+		}
+		return m.out.Access.SaveServerAccess(context.Background(), jobID, a.ip, a.key, a.knownHosts)
+	})
+}
 
-	ip, pool, err := m.resolveOwner(submissionID, s)
-	if err != nil {
-		return "", err
-	}
-	target, err := m.ownerSSHTarget(context.Background(), submissionID, ip)
-	if err != nil {
-		return "", err
-	}
+// Flush saves what could not be saved yet, until ctx ends.
+func (m *Manager) Flush(ctx context.Context) int { return m.saver.Flush(ctx) }
 
-	metrics, err := m.queryPast(context.Background(), ip, pool, sid)
+// savedAccess is the job's saved access, nil key when there is none.
+func (m *Manager) savedAccess(ctx context.Context, jobID string) (ownerAccess, error) {
+	m.mu.Lock()
+	a, ok := m.access[jobID]
+	m.mu.Unlock()
+	if ok || m.out.Access == nil {
+		return a, nil
+	}
+	var err error
+	a.ip, a.key, a.knownHosts, err = m.out.Access.ServerAccess(ctx, jobID)
 	if err != nil {
-		return "", err
+		return ownerAccess{}, fmt.Errorf("read the server VM's saved access: %w", err)
 	}
+	return a, nil
+}
 
-	file, round, size, err := m.latestModel(target, sid)
-	if err != nil {
-		return "", err
-	}
-
-	if err := m.uploadOutput(submissionID, metrics, round, file, size, target); err != nil {
-		return "", err
-	}
-	return fmt.Sprintf("Round %d model (%s) and metrics delivered to the governance layer", round, humanBytes(size)), nil
+func (m *Manager) lookup(jobID string) *sessionState {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.sessions[jobID]
 }
 
 // resolveOwner returns the server VM's IP and the gateway CA pool, from
-// memory or — after a restart — from the saved owner info / gov_layer.
-func (m *Manager) resolveOwner(submissionID string, s *submissionState) (string, *x509.CertPool, error) {
+// memory or — after a restart — from the saved owner info.
+func (m *Manager) resolveOwner(jobID string, s *sessionState, saved ownerAccess) (string, *x509.CertPool, error) {
 	var ip string
 	var pool *x509.CertPool
 	if s != nil {
@@ -241,13 +148,10 @@ func (m *Manager) resolveOwner(submissionID string, s *submissionState) (string,
 		s.mu.Unlock()
 	}
 	if ip == "" {
-		ip = m.savedOwnerIP(submissionID)
+		ip = saved.ip
 	}
 	if ip == "" {
-		var err error
-		if ip, err = m.registryOwnerIP(); err != nil {
-			return "", nil, fmt.Errorf("server VM address unknown: %w", err)
-		}
+		return "", nil, fmt.Errorf("server VM address unknown")
 	}
 	if pool == nil {
 		var err error
@@ -256,64 +160,6 @@ func (m *Manager) resolveOwner(submissionID string, s *submissionState) (string,
 		}
 	}
 	return ip, pool, nil
-}
-
-func (m *Manager) savedOwnerIP(submissionID string) string {
-	if m.out.StateDir == "" {
-		return ""
-	}
-	b, err := os.ReadFile(filepath.Join(m.out.StateDir, fileSID(submissionID), ownerInfoFile))
-	if err != nil {
-		return ""
-	}
-	var info struct {
-		IP string `json:"ip"`
-	}
-	_ = json.Unmarshal(b, &info)
-	return info.IP
-}
-
-func (m *Manager) govGet(rel string, hdr map[string]string) ([]byte, error) {
-	req, err := http.NewRequest(http.MethodGet, m.out.GovLayerURL+rel, nil)
-	if err != nil {
-		return nil, err
-	}
-	for k, v := range hdr {
-		req.Header.Set(k, v)
-	}
-	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("gov_layer %s returned %d", rel, resp.StatusCode)
-	}
-	return body, nil
-}
-
-// registryOwnerIP asks gov_layer for the most recently registered
-// output-owner VM. That registry is not per-submission, so it is only a last
-// resort when neither memory nor the saved owner info has the IP.
-func (m *Manager) registryOwnerIP() (string, error) {
-	hdr := map[string]string{}
-	if m.out.VMRegistryToken != "" {
-		hdr["X-VM-Registry-Token"] = m.out.VMRegistryToken
-	}
-	body, err := m.govGet("/vm-registry/output-owner", hdr)
-	if err != nil {
-		return "", err
-	}
-	var out struct {
-		VM struct {
-			IPAddress string `json:"ip_address"`
-		} `json:"vm"`
-	}
-	if err := json.Unmarshal(body, &out); err != nil || out.VM.IPAddress == "" {
-		return "", fmt.Errorf("gov_layer /vm-registry/output-owner returned no IP")
-	}
-	return out.VM.IPAddress, nil
 }
 
 // gatewayCA is the orchestrator's own gateway CA, which signs every session
@@ -326,21 +172,39 @@ func (m *Manager) gatewayCA() (*x509.CertPool, error) {
 	return pool, nil
 }
 
-func (m *Manager) ownerSSHTarget(ctx context.Context, submissionID, ip string) (sshRunner, error) {
-	if m.out.StateDir == "" {
-		return nil, fmt.Errorf("no saved SSH access to the server VM (state dir not configured)")
+// ownerSSHTarget writes the saved key where ssh can read it; remove deletes
+// that copy.
+func (m *Manager) ownerSSHTarget(ctx context.Context, ip string, saved ownerAccess) (t sshRunner, remove func(), err error) {
+	if len(saved.key) == 0 {
+		return nil, nil, fmt.Errorf("no saved SSH key for this session's server VM")
 	}
-	dir := filepath.Join(m.out.StateDir, fileSID(submissionID))
-	key := filepath.Join(dir, ownerKeyFile)
-	if _, err := os.Stat(key); err != nil {
-		return nil, fmt.Errorf("no saved SSH key for this session's server VM (%s)", key)
+	if err := os.MkdirAll(m.out.TempDir, 0o700); err != nil {
+		return nil, nil, err
 	}
-	t := postapply.SSHTarget{Host: ip, User: m.out.SSHUser, Port: m.out.SSHPort,
-		KeyPath: key, KnownHosts: filepath.Join(dir, ownerKnownHostsFile), Ctx: ctx}
+	dir, err := os.MkdirTemp(m.out.TempDir, "fetch-")
+	if err != nil {
+		return nil, nil, err
+	}
+	remove = func() {
+		if err := os.RemoveAll(dir); err != nil {
+			log.Printf("[flauto] remove a copy of a server VM's SSH key: %v", err)
+		}
+	}
+	key, kh := filepath.Join(dir, ownerKeyFile), filepath.Join(dir, ownerKnownHostsFile)
+	err = os.WriteFile(key, saved.key, 0o600)
+	if err == nil && len(saved.knownHosts) > 0 {
+		err = os.WriteFile(kh, saved.knownHosts, 0o600)
+	}
+	if err != nil {
+		remove()
+		return nil, nil, err
+	}
+	target := postapply.SSHTarget{Host: ip, User: m.out.SSHUser, Port: m.out.SSHPort,
+		KeyPath: key, KnownHosts: kh, Ctx: ctx}
 	if m.newSSH != nil {
-		return m.newSSH(t), nil
+		return m.newSSH(target), remove, nil
 	}
-	return t, nil
+	return target, remove, nil
 }
 
 // pastSession is flo_server's /query_past response (the parts forwarded).
@@ -447,18 +311,26 @@ func (m *Manager) latestModel(t sshRunner, sid string) (string, int, int64, erro
 }
 
 // FetchOutput reads a finished session's metrics and locates its final model
-// on the server VM, for the caller to store (queue mode; the other mode
-// uploads it to gov_layer itself, see collect).
-func (m *Manager) FetchOutput(ctx context.Context, submissionID string) (*floutput.Source, error) {
-	sid := fileSID(submissionID)
-	ip, pool, err := m.resolveOwner(submissionID, m.lookup(submissionID))
+// on the server VM, for the caller to store. The caller closes the Source.
+func (m *Manager) FetchOutput(ctx context.Context, jobID string) (out *floutput.Source, err error) {
+	sid := fileSID(jobID)
+	saved, err := m.savedAccess(ctx, jobID)
 	if err != nil {
 		return nil, err
 	}
-	target, err := m.ownerSSHTarget(ctx, submissionID, ip)
+	ip, pool, err := m.resolveOwner(jobID, m.lookup(jobID), saved)
 	if err != nil {
 		return nil, err
 	}
+	target, remove, err := m.ownerSSHTarget(ctx, ip, saved)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil {
+			remove()
+		}
+	}()
 	ps, err := m.queryPast(ctx, ip, pool, sid)
 	if err != nil {
 		return nil, err
@@ -479,17 +351,19 @@ func (m *Manager) FetchOutput(ctx context.Context, submissionID string) (*floutp
 			out, err := target.Run("sudo python3 - "+remote, script)
 			return []byte(out), err
 		},
+		Cleanup: remove,
 	}, nil
 }
 
 // DropOwnerAccess deletes the saved SSH key of a session's server VM.
-func (m *Manager) DropOwnerAccess(submissionID string) {
-	if m.out.StateDir == "" || submissionID == "" {
+func (m *Manager) DropOwnerAccess(jobID string) {
+	if m.out.Access == nil || jobID == "" {
 		return
 	}
-	if err := os.RemoveAll(filepath.Join(m.out.StateDir, fileSID(submissionID))); err != nil {
-		log.Printf("[flauto] submission %s: remove the server VM's saved SSH key: %v", submissionID, err)
-	}
+	m.mu.Lock()
+	delete(m.access, jobID)
+	m.mu.Unlock()
+	m.saveAccess(jobID)
 }
 
 // pickLatestModel returns the model_<sid>_round_<N>.<ext> entry with the
@@ -514,7 +388,7 @@ func pickLatestModel(names []string, sid string) (string, int, bool) {
 	return best, bestRound, bestRound >= 0
 }
 
-// metricsDoc is the `metrics` part of the upload (contract with gov_layer).
+// metricsDoc is the metrics document kept with the model (floutput reads it).
 type metricsDoc struct {
 	GlobalValidationMetrics json.RawMessage `json:"global_validation_metrics"`
 	SessionConfig           json.RawMessage `json:"session_config"`
@@ -571,109 +445,4 @@ func findRounds(v any, depth int) *int {
 		}
 	}
 	return nil
-}
-
-// countingWriter counts bytes written through it.
-type countingWriter struct {
-	w io.Writer
-	n int64
-}
-
-func (c *countingWriter) Write(p []byte) (int, error) {
-	n, err := c.w.Write(p)
-	c.n += int64(n)
-	return n, err
-}
-
-// uploadOutput streams metrics + the model straight from SSH stdout into a
-// multipart request to gov_layer (parts in order: metrics, round, model).
-func (m *Manager) uploadOutput(submissionID string, ps *pastSession, round int, file string, size int64, t sshRunner) error {
-	metrics, err := buildMetrics(ps)
-	if err != nil {
-		return err
-	}
-	tok, err := m.token()
-	if err != nil {
-		return err
-	}
-
-	pr, pw := io.Pipe()
-	mw := multipart.NewWriter(pw)
-	writeErr := make(chan error, 1)
-	go func() {
-		err := func() error {
-			if err := mw.WriteField("metrics", string(metrics)); err != nil {
-				return err
-			}
-			if err := mw.WriteField("round", strconv.Itoa(round)); err != nil {
-				return err
-			}
-			part, err := mw.CreateFormFile("model", file)
-			if err != nil {
-				return err
-			}
-			cw := &countingWriter{w: part}
-			if err := t.Stream("sudo cat "+m.checkpointDir()+"/"+shellQuote(file), cw); err != nil {
-				return fmt.Errorf("read model: %w", err)
-			}
-			if cw.n != size {
-				return fmt.Errorf("read model: got %d bytes, expected %d", cw.n, size)
-			}
-			return mw.Close()
-		}()
-		// An error here aborts the request body, so gov_layer never sees a
-		// complete (closing-boundary) upload.
-		pw.CloseWithError(err)
-		writeErr <- err
-	}()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		m.out.GovLayerURL+"/fl-output/"+url.PathEscape(submissionID), pr)
-	if err != nil {
-		pr.CloseWithError(err)
-		<-writeErr
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+tok)
-	req.Header.Set("Content-Type", mw.FormDataContentType())
-
-	client := m.uploadClient
-	if client == nil {
-		client = &http.Client{} // no overall timeout: the model may be large
-	}
-	resp, doErr := client.Do(req)
-	var status int
-	var body []byte
-	if doErr == nil {
-		status = resp.StatusCode
-		body, _ = io.ReadAll(io.LimitReader(resp.Body, 4096))
-		resp.Body.Close()
-	}
-	pr.CloseWithError(errors.New("upload finished")) // unblock the writer if gov_layer stopped reading
-	wErr := <-writeErr
-	if doErr == nil && status != http.StatusCreated {
-		return fmt.Errorf("upload to gov_layer returned %d: %s", status, truncate(string(body), 200))
-	}
-	if wErr != nil {
-		return wErr
-	}
-	if doErr != nil {
-		return fmt.Errorf("upload to gov_layer: %w", doErr)
-	}
-	return nil
-}
-
-func humanBytes(n int64) string {
-	const unit = 1024
-	if n < unit {
-		return fmt.Sprintf("%d B", n)
-	}
-	div, exp := int64(unit), 0
-	for v := n / unit; v >= unit; v /= unit {
-		div *= unit
-		exp++
-	}
-	return fmt.Sprintf("%.1f %cB", float64(n)/float64(div), "KMGTPE"[exp])
 }

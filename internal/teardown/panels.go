@@ -10,15 +10,15 @@ import (
 // Panels is where the provisioning panels' events go (*vmsession.Store).
 // The panels show the teardown as a "Cleanup" phase after the output:
 //
-//   - the server run's panel (owner/operator): one "Cleanup: server VM" /
+//   - the server run's panel (owner): one "Cleanup: server VM" /
 //     "Cleanup: <username>'s VM" step per VM, then a "Cleanup" summary;
 //   - each provider's run panel: only their own VM, as "Cleanup: your VM",
 //     then a "Cleanup" summary for it.
 //
-// Runs are found in the (persistent) store by submission; a submission
+// Runs are found in the (persistent) store by job; a job
 // with no runs there gets no panel events.
 type Panels interface {
-	SubmissionRuns(submissionID string) []vmsession.RunRef
+	JobRuns(jobID string) []vmsession.RunRef
 	AppendEvent(token, step, command, status, message string) bool
 }
 
@@ -36,17 +36,17 @@ const ProviderStep = "Cleanup: your VM"
 // SummaryStep is the final step on every panel.
 const SummaryStep = "Cleanup"
 
-func (m *Manager) runs(sub string) []vmsession.RunRef {
+func (m *Manager) runs(jobID string) []vmsession.RunRef {
 	if m.o.Panels == nil {
 		return nil
 	}
-	return m.o.Panels.SubmissionRuns(sub)
+	return m.o.Panels.JobRuns(jobID)
 }
 
 // panelPart reports one part on the server panel and on its provider's.
-func (m *Manager) panelPart(sub string, p *Part, status, msg string) {
+func (m *Manager) panelPart(jobID string, p *Part, status, msg string) {
 	m.progress(fmt.Sprintf("%s: %s — %s", PartStep(p), status, msg))
-	for _, r := range m.runs(sub) {
+	for _, r := range m.runs(jobID) {
 		switch {
 		case r.Role == "user":
 			m.o.Panels.AppendEvent(r.Token, PartStep(p), "", status, msg)
@@ -59,8 +59,8 @@ func (m *Manager) panelPart(sub string, p *Part, status, msg string) {
 // panelSummary closes the phase: the session summary on the server panel,
 // and for each provider whose part ran in this pass (parts), their own
 // outcome on their panel. parts nil: every provider panel gets msg.
-func (m *Manager) panelSummary(sub, status, msg string, parts []*Part) {
-	for _, r := range m.runs(sub) {
+func (m *Manager) panelSummary(jobID, status, msg string, parts []*Part) {
+	for _, r := range m.runs(jobID) {
 		if r.Role == "user" {
 			m.o.Panels.AppendEvent(r.Token, SummaryStep, "", status, msg)
 			continue
@@ -74,7 +74,7 @@ func (m *Manager) panelSummary(sub, status, msg string, parts []*Part) {
 				continue
 			}
 			m.mu.Lock()
-			st, reason := p.Status, p.Message
+			st := p.Status
 			m.mu.Unlock()
 			switch st {
 			case StatusDeleted:
@@ -82,11 +82,7 @@ func (m *Manager) panelSummary(sub, status, msg string, parts []*Part) {
 			case StatusNeedsToken:
 				m.o.Panels.AppendEvent(r.Token, SummaryStep, "", "error", "Your VM is not deleted yet — paste a fresh Azure token")
 			default:
-				if m.PlainReasons {
-					m.o.Panels.AppendEvent(r.Token, SummaryStep, "", "error", "Your VM is not deleted yet. The platform keeps trying by itself.")
-					continue
-				}
-				m.o.Panels.AppendEvent(r.Token, SummaryStep, "", "error", "Your VM could not be deleted: "+reason)
+				m.o.Panels.AppendEvent(r.Token, SummaryStep, "", "error", "Your VM is not deleted yet. The platform keeps trying by itself.")
 			}
 		}
 	}

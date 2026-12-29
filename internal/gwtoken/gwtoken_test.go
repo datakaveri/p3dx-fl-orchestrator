@@ -1,15 +1,16 @@
 package gwtoken
 
 import (
+	"context"
 	"crypto/rsa"
 	"encoding/base64"
 	"math/big"
-	"os"
-	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+
+	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/memdb"
 )
 
 // publicKey rebuilds the key from the published set, as the gateway does.
@@ -49,14 +50,10 @@ func role(c jwt.MapClaims) any {
 }
 
 func TestKeyIsKeptAndTokensCarryWhatTheGatewayChecks(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "jobs", "gateway-signing.key")
-	s, err := LoadOrCreate(path, "http://orch")
+	db := memdb.New()
+	s, err := LoadOrCreate(context.Background(), db, "http://orch")
 	if err != nil {
 		t.Fatal(err)
-	}
-	info, err := os.Stat(path)
-	if err != nil || info.Mode().Perm() != 0o600 {
-		t.Fatalf("key file: %v %v", info, err)
 	}
 	if s.key.N.BitLen() < 2048 {
 		t.Fatal("key too short")
@@ -77,7 +74,7 @@ func TestKeyIsKeptAndTokensCarryWhatTheGatewayChecks(t *testing.T) {
 	if c["azp"] != "p3dx-fl-orchestrator" || role(c) != "fl-orchestrator" {
 		t.Fatalf("orchestrator claims = %v", c)
 	}
-	again, err := LoadOrCreate(path, "http://orch")
+	again, err := LoadOrCreate(context.Background(), db, "http://orch")
 	if err != nil || again.kid != s.kid {
 		t.Fatalf("a restart changed the key: %v", err)
 	}
@@ -85,15 +82,13 @@ func TestKeyIsKeptAndTokensCarryWhatTheGatewayChecks(t *testing.T) {
 }
 
 func TestBrokenKeyIsNotReplaced(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "k")
-	if err := os.WriteFile(path, []byte("garbage"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := LoadOrCreate(path, "x"); err == nil {
+	db := memdb.New()
+	db.Keys["gateway-signing"] = memdb.Key{Key: []byte("garbage")}
+	if _, err := LoadOrCreate(context.Background(), db, "x"); err == nil {
 		t.Fatal("want an error")
 	}
-	if b, _ := os.ReadFile(path); string(b) != "garbage" {
-		t.Fatal("the file was overwritten")
+	if string(db.Keys["gateway-signing"].Key) != "garbage" {
+		t.Fatal("the key was overwritten")
 	}
 }
 

@@ -46,7 +46,7 @@ func newRun(t *testing.T, infra Infra) (*Provisioner, string) {
 	}
 	store := vmsession.NewStore()
 	p := New(&config.Config{SSHUser: "azureuser", SSHPort: "22"}, store, flauto.NewManager(store, nil, 12345), nil, nil, infra)
-	return p, store.CreateToken("alice", "user")
+	return p, store.CreateRun(vmsession.RunInfo{Username: "alice", Role: "user"})
 }
 
 func (p *Provisioner) events(token string) []string {
@@ -61,14 +61,14 @@ func (p *Provisioner) events(token string) []string {
 func TestRunCreatesVMThroughInfraManager(t *testing.T) {
 	infra := &fakeInfra{
 		events:  []infraclient.Event{{Seq: 1, Step: "Terraform init", Status: "running"}, {Seq: 2, Step: "VM setup", Status: "running", Message: "Pulling images"}},
-		outputs: infraclient.Outputs{PublicIP: "20.1.2.3", VMName: "FL-VM", SSHCommand: "ssh x@20.1.2.3"},
+		outputs: infraclient.Outputs{VMName: "FL-VM", SSHCommand: "ssh x@20.1.2.3"},
 	}
 	p, token := newRun(t, infra)
-	p.RunAutoProvision(RunAutoProvisionInput{Token: token, Username: "alice", Role: "user", VMName: "My VM", RunKey: "rk"})
+	p.RunAutoProvision(RunAutoProvisionInput{Token: token, Username: "alice", Role: "user", JobID: "job-1-a", RunKey: "rk"})
 
 	got := strings.Join(p.events(token), "\n")
 	for _, want := range []string{
-		`Starting|running|Provisioning VM "my-vm" for alice (user).`,
+		`Starting|running|Provisioning VM "p3dx-fl-job1a" for alice (user).`,
 		"SSH key|running|", "SSH key|ok|",
 		"Terraform init|running|", "VM setup|running|Pulling images",
 		`Creating VM|done|VM "FL-VM" created. Connect: ssh x@20.1.2.3 Download your SSH key below.`,
@@ -78,7 +78,7 @@ func TestRunCreatesVMThroughInfraManager(t *testing.T) {
 		}
 	}
 	r := infra.req
-	if r.Workload != "fl" || r.Name != "my-vm" || r.Role != "user" || r.Owner != "alice" || r.InstanceKey != "" ||
+	if r.Workload != "fl" || r.Name != "p3dx-fl-job1a" || r.Role != "user" || r.Owner != "alice" || r.InstanceKey != "" ||
 		!strings.HasPrefix(r.SSHPublicKey, "ssh-ed25519 ") || !strings.Contains(r.SSHPrivateKey, "PRIVATE KEY") {
 		t.Errorf("request = %+v", r)
 	}
@@ -89,7 +89,7 @@ func TestRunCreatesVMThroughInfraManager(t *testing.T) {
 	if _, ok := p.TakePrivateKey(token); ok {
 		t.Error("key must be handed out only once")
 	}
-	if p.IsProvisioning("rk") {
+	if _, busy := p.activeRunKeys.Load("rk"); busy {
 		t.Error("run key still active")
 	}
 }
@@ -97,10 +97,10 @@ func TestRunCreatesVMThroughInfraManager(t *testing.T) {
 func TestRunProviderRequestAndDryRunWording(t *testing.T) {
 	infra := &fakeInfra{dryRun: true}
 	p, token := newRun(t, infra)
-	p.RunAutoProvision(RunAutoProvisionInput{Token: token, Username: "Bob", Role: "data-provider", SubmissionID: "gov-1a2b3c4d-5e6f", RunKey: "rk"})
+	p.RunAutoProvision(RunAutoProvisionInput{Token: token, Username: "Bob", Role: "data-provider", JobID: "job-1-1a2b3c4d5e", RunKey: "rk"})
 
 	r := infra.req
-	if r.Group != "gov-1a2b3c4d-5e6f" || r.Name != "p3dx-fl-1a2b3c4d5e" || r.InstanceKey != "bob" || r.Owner != "Bob" {
+	if r.Group != "job-1-1a2b3c4d5e" || r.Name != "p3dx-fl-1a2b3c4d5e" || r.InstanceKey != "bob" || r.Owner != "Bob" {
 		t.Errorf("request = %+v", r)
 	}
 	if first := p.events(token)[0]; first != `Starting|running|Provisioning VM "p3dx-fl-1a2b3c4d5e" for Bob (data-provider) in dry-run mode.` {
@@ -108,21 +108,21 @@ func TestRunProviderRequestAndDryRunWording(t *testing.T) {
 	}
 }
 
-func TestRunPreVMFailureShowsInfraMessageAndOffersNoKey(t *testing.T) {
+func TestRunPreVMFailureKeepsInfraTextOffThePanelAndOffersNoKey(t *testing.T) {
 	msg := "AZURE_TOKEN_EXPIRED: your stored Azure token expired"
+	boom := &infraclient.Error{Code: "AZURE_TOKEN_EXPIRED", Message: msg}
 	infra := &fakeInfra{
 		events: []infraclient.Event{{Seq: 1, Step: "Azure access", Status: "error", Message: msg}},
-		jobErr: &infraclient.Error{Code: "AZURE_TOKEN_EXPIRED", Message: msg},
+		jobErr: boom,
 	}
 	p, token := newRun(t, infra)
-	p.RunAutoProvision(RunAutoProvisionInput{Token: token, Username: "alice", Role: "user", RunKey: "rk"})
+	err := p.RunAutoProvision(RunAutoProvisionInput{Token: token, Username: "alice", Role: "user", JobID: "job-1-a", RunKey: "rk"})
 
-	evs := p.events(token)
-	if evs[len(evs)-2] != "Azure access|error|"+msg {
-		t.Errorf("events = %v", evs)
+	if !errors.Is(err, error(boom)) {
+		t.Errorf("err = %v", err)
 	}
-	if last := evs[len(evs)-1]; last != "Provisioning failed|error|"+msg {
-		t.Errorf("last event = %q", last)
+	if got := strings.Join(p.events(token), "\n"); strings.Contains(got, msg) || strings.Contains(got, "|error|") {
+		t.Errorf("events:\n%s", got)
 	}
 	if _, ok := p.TakePrivateKey(token); ok {
 		t.Error("a failure before any VM exists must not offer a key")
@@ -132,25 +132,30 @@ func TestRunPreVMFailureShowsInfraMessageAndOffersNoKey(t *testing.T) {
 func TestRunTerraformFailureKeepsKey(t *testing.T) {
 	infra := &fakeInfra{jobErr: &infraclient.Error{Code: "TERRAFORM_FAILED", Message: "boom"}}
 	p, token := newRun(t, infra)
-	p.RunAutoProvision(RunAutoProvisionInput{Token: token, Username: "alice", Role: "user", RunKey: "rk"})
+	p.RunAutoProvision(RunAutoProvisionInput{Token: token, Username: "alice", Role: "user", JobID: "job-1-a", RunKey: "rk"})
 	if _, ok := p.TakePrivateKey(token); !ok {
 		t.Error("a failure after terraform started must keep the key: the VM may exist")
 	}
 }
 
 func TestRunInfraDownFailsBeforeStarting(t *testing.T) {
-	p, token := newRun(t, &fakeInfra{healthErr: errors.New("infra manager: connection refused")})
-	p.RunAutoProvision(RunAutoProvisionInput{Token: token, Username: "alice", Role: "user", RunKey: "rk"})
-	if evs := p.events(token); len(evs) != 1 || !strings.HasPrefix(evs[0], "Provisioning failed|error|infra manager") {
-		t.Errorf("events = %v", evs)
+	down := errors.New("infra manager: connection refused")
+	p, token := newRun(t, &fakeInfra{healthErr: down})
+	err := p.RunAutoProvision(RunAutoProvisionInput{Token: token, Username: "alice", Role: "user", JobID: "job-1-a", RunKey: "rk"})
+	if evs := p.events(token); !errors.Is(err, down) || len(evs) != 0 {
+		t.Errorf("err = %v, events = %v", err, evs)
 	}
 }
 
 func TestDuplicateRunKeyIsRefused(t *testing.T) {
-	p, token := newRun(t, &fakeInfra{})
+	infra := &fakeInfra{}
+	p, token := newRun(t, infra)
 	p.activeRunKeys.Store("rk", struct{}{})
-	p.RunAutoProvision(RunAutoProvisionInput{Token: token, Username: "alice", Role: "user", RunKey: "rk"})
-	if evs := p.events(token); len(evs) != 1 || !strings.HasPrefix(evs[0], "Starting|error|") {
-		t.Errorf("events = %v", evs)
+	err := p.RunAutoProvision(RunAutoProvisionInput{Token: token, Username: "alice", Role: "user", JobID: "job-1-a", RunKey: "rk"})
+	if err == nil || !strings.Contains(err.Error(), "already in progress") {
+		t.Errorf("err = %v", err)
+	}
+	if evs := p.events(token); len(evs) != 0 || infra.req.Name != "" {
+		t.Errorf("events = %v, request = %+v", evs, infra.req)
 	}
 }

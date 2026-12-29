@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/govclient"
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/vmsession"
 )
 
@@ -47,23 +46,22 @@ func (w *watcher) wait(t *testing.T) error {
 	}
 }
 
-var oneRound = &govclient.FLRunConfig{NumRounds: 1, LocalEpochs: 1, LearningRate: 0.001, BatchSize: 4}
+var oneRound = &FLRunConfig{NumRounds: 1, LocalEpochs: 1, LearningRate: 0.001, BatchSize: 4}
 
 // watched is a session against a stub gateway with two clients connected.
 func watched(t *testing.T, src FLConfigSource) (*Manager, *gateway, *watcher, *vmsession.Store, string) {
 	g := newGateway(t)
 	store := vmsession.NewStore()
-	run := store.CreateToken("owner", "user")
+	run := store.CreateRun(vmsession.RunInfo{Username: "owner", Role: "user"})
 	m := NewManager(store, staticToken("svc-token"), g.port)
 	w := newWatcher()
 	m.SetWatcher(w)
 	m.SetWaits(5*time.Second, 10*time.Millisecond, 10*time.Millisecond)
 	m.SetFLConfigSource(src)
-	m.SetSessionEndHook(func(string) { t.Error("the session-end hook ran although someone is watching") })
-	if err := m.SetGatewayCA("sub-1", g.caPEM(), testPin); err != nil {
+	if err := m.SetGatewayCA("job-1", g.caPEM(), testPin); err != nil {
 		t.Fatal(err)
 	}
-	m.RegisterOwnerVM("sub-1", "127.0.0.1", run)
+	m.RegisterOwnerVM("job-1", "127.0.0.1", run)
 	return m, g, w, store, run
 }
 
@@ -78,7 +76,7 @@ func events(store *vmsession.Store, run string) string {
 
 func TestWatcherFollowsTheSession(t *testing.T) {
 	m, g, w, store, run := watched(t, &stubFLConfig{fl: oneRound})
-	m.RegisterExpectedProviders("sub-1", 2)
+	m.RegisterExpectedProviders("job-1", 2)
 	if err := w.wait(t); err != nil {
 		t.Fatal(err)
 	}
@@ -87,7 +85,7 @@ func TestWatcherFollowsTheSession(t *testing.T) {
 	w.mu.Lock()
 	got := strings.Join(w.got, ",")
 	w.mu.Unlock()
-	if got != "clients sub-1 2/2,round sub-1 0/1" {
+	if got != "clients job-1 2/2,round job-1 0/1" {
 		t.Fatalf("watcher got %q", got)
 	}
 	if ev := events(store, run); strings.Contains(ev, "Collecting output") || !strings.Contains(ev, "FL session|done|done") {
@@ -98,7 +96,7 @@ func TestWatcherFollowsTheSession(t *testing.T) {
 func TestWatcherIsToldWhatWentWrong(t *testing.T) {
 	// The contract cannot be read.
 	m, _, w, store, run := watched(t, &stubFLConfig{err: testErr("boom")})
-	m.RegisterExpectedProviders("sub-1", 2)
+	m.RegisterExpectedProviders("job-1", 2)
 	if err := w.wait(t); err == nil || errors.Is(err, ErrNotJoined) {
 		t.Fatalf("err = %v", err)
 	}
@@ -108,48 +106,29 @@ func TestWatcherIsToldWhatWentWrong(t *testing.T) {
 	// Not everyone joins in time.
 	m, _, w, store, run = watched(t, &stubFLConfig{fl: oneRound})
 	m.SetWaits(80*time.Millisecond, 10*time.Millisecond, 0)
-	m.RegisterExpectedProviders("sub-1", 3)
+	m.RegisterExpectedProviders("job-1", 3)
 	if err := w.wait(t); !errors.Is(err, ErrNotJoined) {
 		t.Fatalf("err = %v", err)
+	}
+	time.Sleep(60 * time.Millisecond)
+	if len(w.ended) != 0 {
+		t.Fatal("ended more than once")
 	}
 	if ev := events(store, run); strings.Contains(ev, "|error|") {
 		t.Fatalf("flauto reported it too:\n%s", ev)
 	}
 }
 
-// Without a watcher, giving up on clients now ends the session, or its VMs
-// would run for ever.
-func TestGiveUpOnClientsEndsTheSession(t *testing.T) {
-	g := newGateway(t)
-	store := vmsession.NewStore()
-	run := store.CreateToken("owner", "user")
-	m := NewManager(store, staticToken("svc-token"), g.port)
-	m.SetWaits(80*time.Millisecond, 10*time.Millisecond, 0)
-	ended := make(chan string, 4)
-	m.SetSessionEndHook(func(id string) { ended <- id })
-	_ = m.SetGatewayCA("sub-1", g.caPEM(), testPin)
-	m.RegisterOwnerVM("sub-1", "127.0.0.1", run)
-	m.RegisterExpectedProviders("sub-1", 3)
-	waitHook(t, ended, "sub-1")
-	time.Sleep(60 * time.Millisecond)
-	if len(ended) != 0 {
-		t.Fatal("ended more than once")
-	}
-	if ev := events(store, run); strings.Count(ev, "Waiting for clients|error|Gave up") != 1 {
-		t.Fatalf("events:\n%s", ev)
-	}
-}
-
 func TestAbortReleasesAWaitingClientRun(t *testing.T) {
 	m := NewManager(vmsession.NewStore(), staticToken("x"), 1)
-	ctx := m.Context("sub-1")
+	ctx := m.Context("job-1")
 	got := make(chan error, 1)
 	go func() {
-		_, _, err := m.WaitOwnerIP("sub-1", time.Minute)
+		_, _, err := m.WaitOwnerIP("job-1", time.Minute)
 		got <- err
 	}()
 	time.Sleep(20 * time.Millisecond)
-	m.Abort("sub-1")
+	m.Abort("job-1")
 	select {
 	case err := <-got:
 		if !errors.Is(err, ErrAborted) {
@@ -160,11 +139,11 @@ func TestAbortReleasesAWaitingClientRun(t *testing.T) {
 	}
 	// One that asks only now must not wait for a "new" session either.
 	start := time.Now()
-	if _, _, err := m.WaitOwnerIP("sub-1", time.Minute); !errors.Is(err, ErrAborted) || time.Since(start) > time.Second {
+	if _, _, err := m.WaitOwnerIP("job-1", time.Minute); !errors.Is(err, ErrAborted) || time.Since(start) > time.Second {
 		t.Fatalf("late waiter: %v after %s", err, time.Since(start))
 	}
-	m.PrepareOwnerRun("sub-1")
-	if !m.Aborted("sub-1") || ctx.Err() == nil || m.Context("sub-1").Err() == nil || m.Aborted("sub-2") {
+	m.PrepareOwnerRun("job-1")
+	if !m.Aborted("job-1") || ctx.Err() == nil || m.Context("job-1").Err() == nil || m.Aborted("job-2") {
 		t.Fatal("an aborted session was replaced")
 	}
 }
@@ -179,7 +158,7 @@ func TestAbortCancelsExecuteCommandAndSilencesTheSession(t *testing.T) {
 		close(hold)
 		<-g.execDone // the stub's own handler
 	}()
-	m.RegisterExpectedProviders("sub-1", 2)
+	m.RegisterExpectedProviders("job-1", 2)
 	deadline := time.Now().Add(5 * time.Second)
 	for !strings.Contains(events(store, run), "Starting FL session|ok") {
 		if time.Now().After(deadline) {
@@ -190,7 +169,7 @@ func TestAbortCancelsExecuteCommandAndSilencesTheSession(t *testing.T) {
 	time.Sleep(30 * time.Millisecond)
 	before := events(store, run)
 	aborted := make(chan struct{})
-	go func() { m.Abort("sub-1"); close(aborted) }()
+	go func() { m.Abort("job-1"); close(aborted) }()
 	select {
 	case <-aborted: // it waits for the session's goroutines
 	case <-time.After(5 * time.Second):
@@ -203,8 +182,8 @@ func TestAbortCancelsExecuteCommandAndSilencesTheSession(t *testing.T) {
 	if len(w.ended) != 0 {
 		t.Fatal("the watcher was told about an aborted session")
 	}
-	m.RegisterExpectedProviders("sub-1", 2)
-	m.RegisterOwnerVM("sub-1", "127.0.0.1", run)
+	m.RegisterExpectedProviders("job-1", 2)
+	m.RegisterOwnerVM("job-1", "127.0.0.1", run)
 	if events(store, run) != before {
 		t.Fatal("an aborted session started again")
 	}
@@ -212,9 +191,9 @@ func TestAbortCancelsExecuteCommandAndSilencesTheSession(t *testing.T) {
 
 func TestAbortStopsPolling(t *testing.T) {
 	m, g, _, _, _ := watched(t, &stubFLConfig{fl: oneRound})
-	m.RegisterExpectedProviders("sub-1", 3) // never enough
+	m.RegisterExpectedProviders("job-1", 3) // never enough
 	time.Sleep(50 * time.Millisecond)
-	m.Abort("sub-1")
+	m.Abort("job-1")
 	g.mu.Lock()
 	polls := len(g.auths)
 	g.mu.Unlock()
@@ -228,13 +207,13 @@ func TestAbortStopsPolling(t *testing.T) {
 
 func TestFetchOutput(t *testing.T) {
 	gw, _ := queryPastGateway(t, 0)
-	ssh := &fakeSSH{files: map[string][]byte{"model_sub_1_round_2.pt": []byte("weights")}}
-	m, _ := setupOutputManager(t, gw, newGovFake(t), ssh)
-	src, err := m.FetchOutput(context.Background(), "sub/1")
+	ssh := &fakeSSH{files: map[string][]byte{"model_job_1_round_2.pt": []byte("weights")}}
+	m, _ := setupOutputManager(t, gw, ssh)
+	src, err := m.FetchOutput(context.Background(), "job/1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if src.Round != 2 || src.Size != 7 || src.File != "model_sub_1_round_2.pt" || !strings.Contains(string(src.Metrics), "accuracy") {
+	if src.Round != 2 || src.Size != 7 || src.File != "model_job_1_round_2.pt" || !strings.Contains(string(src.Metrics), "accuracy") {
 		t.Fatalf("%+v", src)
 	}
 	var b strings.Builder
@@ -245,11 +224,11 @@ func TestFetchOutput(t *testing.T) {
 	ssh.mu.Lock()
 	last := ssh.remotes[len(ssh.remotes)-1]
 	ssh.mu.Unlock()
-	if last != "sudo python3 - ~/'flotilla/deployment/checkpoints'/'model_sub_1_round_2.pt'" {
+	if last != "sudo python3 - ~/'flotilla/deployment/checkpoints'/'model_job_1_round_2.pt'" {
 		t.Fatalf("inspector ran as %q", last)
 	}
-	m.DropOwnerAccess("sub/1")
-	if _, err := m.FetchOutput(context.Background(), "sub/1"); err == nil {
+	m.DropOwnerAccess("job/1")
+	if _, err := m.FetchOutput(context.Background(), "job/1"); err == nil {
 		t.Fatal("the saved SSH key was kept")
 	}
 }
@@ -258,7 +237,7 @@ func TestCheckFLConfig(t *testing.T) {
 	if err := CheckFLConfig(oneRound); err != nil {
 		t.Fatal(err)
 	}
-	if CheckFLConfig(nil) == nil || CheckFLConfig(&govclient.FLRunConfig{}) == nil || ModelID() != "FedAT_CNN" {
+	if CheckFLConfig(nil) == nil || CheckFLConfig(&FLRunConfig{}) == nil || ModelID() != "FedAT_CNN" {
 		t.Fatal("wrong answer")
 	}
 }
@@ -278,7 +257,7 @@ func TestLostConnectionIsNotTheEndOfTheTraining(t *testing.T) {
 			g.execHold, g.status = hold, "running"
 			g.mu.Unlock()
 			defer func() { close(hold); <-g.execDone }()
-			m.RegisterExpectedProviders("sub-1", 2)
+			m.RegisterExpectedProviders("job-1", 2)
 			for end := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
 				g.mu.Lock()
 				started := g.execBody != nil
@@ -321,7 +300,7 @@ func TestLostClientEndsAStuckTraining(t *testing.T) {
 	}
 	g.mu.Unlock()
 	defer func() { close(hold); <-g.execDone }()
-	m.RegisterExpectedProviders("sub-1", 2)
+	m.RegisterExpectedProviders("job-1", 2)
 	quiet := func(what string, step func()) {
 		t.Helper()
 		for i := 0; i < 8; i++ {
@@ -338,7 +317,7 @@ func TestLostClientEndsAStuckTraining(t *testing.T) {
 	if err := w.wait(t); !errors.Is(err, ErrClientLost) {
 		t.Fatalf("err = %v", err)
 	}
-	m.Abort("sub-1")
+	m.Abort("job-1")
 	if len(w.ended) != 0 || strings.Contains(events(store, run), "|error|") {
 		t.Fatalf("told twice: %s", events(store, run))
 	}

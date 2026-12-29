@@ -1,45 +1,25 @@
 package httpapi
 
-// Queue mode (FL_RMQ_URL): jobs come from gov_layer's queue and run by
-// themselves (internal/flrun). The routes here only watch them, hand out the
-// result, and give client VMs their gateway tokens: nobody starts or changes a
-// session by hand.
+// Jobs come from gov_layer's queue and run by themselves (internal/flrun). The
+// routes only watch them, hand out the result, and give client VMs their
+// gateway tokens: nobody starts or changes a session by hand.
 
 import (
+	"bytes"
 	"context"
 	"log"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 
-	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/config"
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/fljob"
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/floutput"
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/flqueue"
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/gwtoken"
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/vmsession"
 )
-
-// loadQueueState loads the saved jobs and the gateway signing key.
-func loadQueueState(cfg *config.Config) (*fljob.Store, *gwtoken.Signer) {
-	jobs, err := fljob.Open(cfg.JobsDir)
-	if err != nil {
-		log.Fatalf("[fl-orchestrator] saved jobs: %v", err)
-	}
-	keys, err := gwtoken.LoadOrCreate(filepath.Join(cfg.JobsDir, "gateway-signing.key"), cfg.AAAPublicURL)
-	if err != nil {
-		log.Fatalf("[fl-orchestrator] gateway signing key: %v", err)
-	}
-	if err := os.MkdirAll(cfg.OutputDir, 0o700); err != nil {
-		log.Fatalf("[fl-orchestrator] result directory: %v", err)
-	}
-	keepOutOfGit(cfg.OutputDir)
-	return jobs, keys
-}
 
 // cleanupPanels replaces a clean-up step's line on the panels instead of adding
 // one: a deletion is retried until it works, which would fill them otherwise.
@@ -51,22 +31,23 @@ func (p cleanupPanels) AppendEvent(token, step, command, status, message string)
 
 // carriesOn: a restart keeps the panels of a job that has not ended.
 func carriesOn(jobs *fljob.Store, id string) bool {
-	if jobs == nil {
-		return false
-	}
 	job, ok := jobs.Get(id)
 	return ok && !job.Ended()
 }
 
 // Start takes up the saved jobs and consumes the queue until ctx is cancelled.
-// Without FL_RMQ_URL it does nothing.
 func (s *Server) Start(ctx context.Context) {
-	if s.runner == nil {
-		return
-	}
 	s.resume()
 	consumer := &flqueue.Consumer{URL: s.cfg.RMQURL, Queue: s.cfg.RMQQueue, Accept: s.runner.Accept}
 	go consumer.Run(ctx)
+}
+
+// Flush saves what could not be saved yet, until ctx ends.
+func (s *Server) Flush(ctx context.Context) {
+	left := s.jobs.Flush(ctx) + s.store.Flush(ctx) + s.teardown.Flush(ctx) + s.flow.Flush(ctx)
+	if left > 0 {
+		log.Printf("[fl-orchestrator] %d records could not be saved to the database", left)
+	}
 }
 
 // resume takes up what the last process left: interrupted teardowns and the
@@ -76,7 +57,7 @@ func (s *Server) resume() {
 	s.runner.Start()
 }
 
-func (s *Server) registerQueueRoutes(r chi.Router) {
+func (s *Server) registerRoutes(r chi.Router) {
 	r.Group(func(r chi.Router) {
 		r.Use(s.requireJWT)
 		r.Get("/vm-provisioning/private-key", s.getPrivateKey)
@@ -86,7 +67,10 @@ func (s *Server) registerQueueRoutes(r chi.Router) {
 		r.Get("/fl-output/{jobId}", s.getFLOutput)
 		r.Get("/fl-output/{jobId}/download", s.getFLOutputDownload)
 	})
+	// Unauthenticated by nature: SSE (EventSource can't set headers).
 	r.Get("/vm-provisioning/stream", s.getStream)
+	// The gateway CA certificate, public: FL clients pin it to trust session
+	// gateways.
 	r.Get("/gateway-ca-cert", s.getGatewayCACert)
 	// The public key the session gateways verify tokens with.
 	r.Get("/fl/gateway-keys", s.getGatewayKeys)
@@ -107,7 +91,7 @@ func (s *Server) queueRuns(runs []vmsession.RunSummary, username string) []queue
 	out := make([]queueRun, len(runs))
 	for i, run := range runs {
 		out[i] = queueRun{RunSummary: run}
-		job, ok := s.jobs.Get(run.SubmissionID)
+		job, ok := s.jobs.Get(run.JobID)
 		if !ok {
 			continue
 		}
@@ -155,7 +139,7 @@ func (s *Server) getFLOutput(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	view, err := floutput.Load(filepath.Join(s.cfg.OutputDir, job.JobID), job.JobID)
+	view, err := floutput.Load(r.Context(), s.results, job.JobID)
 	if err != nil {
 		s.outputFailed(w, job.JobID, err)
 		return
@@ -169,31 +153,19 @@ func (s *Server) getFLOutputDownload(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	dir := filepath.Join(s.cfg.OutputDir, job.JobID)
-	model, _, err := floutput.Model(dir, job.JobID)
+	result, err := s.results.LoadResult(r.Context(), job.JobID, true)
 	if err != nil {
 		s.outputFailed(w, job.JobID, err)
 		return
 	}
-	if model == nil {
+	if result == nil {
 		writeJSON(w, http.StatusNotFound, j{"status": "FAILED", "error": "NO_MODEL",
 			"message": "There is no model for this session yet."})
 		return
 	}
-	f, err := os.Open(filepath.Join(dir, model.File))
-	if err != nil {
-		s.outputFailed(w, job.JobID, err)
-		return
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		s.outputFailed(w, job.JobID, err)
-		return
-	}
 	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Content-Disposition", `attachment; filename="`+model.File+`"`)
-	http.ServeContent(w, r, model.File, info.ModTime(), f)
+	w.Header().Set("Content-Disposition", `attachment; filename="`+result.ModelFile+`"`)
+	http.ServeContent(w, r, result.ModelFile, result.FetchedAt, bytes.NewReader(result.Model))
 }
 
 // GET /fl/gateway-keys — the public JWKS of the orchestrator's gateway tokens.

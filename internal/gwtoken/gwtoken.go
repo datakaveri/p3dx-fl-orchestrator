@@ -1,10 +1,11 @@
 // Package gwtoken lets the orchestrator act as the token issuer of its own
-// session gateways (queue mode): it signs the short-lived tokens the gateway
+// session gateways: it signs the short-lived tokens the gateway
 // accepts from client VMs and from the orchestrator, publishes the public key,
 // and makes the per-VM secrets a client VM trades for its tokens.
 package gwtoken
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -15,10 +16,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"io/fs"
 	"math/big"
-	"os"
-	"path/filepath"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -29,7 +27,7 @@ const TTL = 5 * time.Minute
 
 // What the gateway checks (fedml-ng-flotilla-deploy, deployment/gateway).
 const (
-	vmClient           = "flotilla-vm"
+	VMClient           = "flotilla-vm"
 	vmRole             = "provider"
 	orchestratorClient = "p3dx-fl-orchestrator"
 	orchestratorRole   = "fl-orchestrator"
@@ -44,54 +42,60 @@ type Signer struct {
 	issuer string
 }
 
-// LoadOrCreate loads the signing key at path (PKCS#8 PEM), creating it with
-// mode 0600 when missing.
-func LoadOrCreate(path, issuer string) (*Signer, error) {
-	key, err := loadOrCreateKey(path)
+// Database keeps the signing key.
+type Database interface {
+	// ServiceKey returns a nil key when there is none by that name.
+	ServiceKey(ctx context.Context, name string) (key, certificate []byte, err error)
+	// AddServiceKey stores a key unless one by that name is there already.
+	AddServiceKey(ctx context.Context, name string, key, certificate []byte) error
+}
+
+// keyName is the signing key in the database.
+const keyName = "gateway-signing"
+
+// LoadOrCreate loads the signing key from db, creating it on first start. A
+// stored key that cannot be used is an error: it is never replaced.
+func LoadOrCreate(ctx context.Context, db Database, issuer string) (*Signer, error) {
+	key, err := loadOrCreateKey(ctx, db)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("signing key: %w", err)
 	}
 	return &Signer{key: key, kid: thumbprint(&key.PublicKey), issuer: issuer}, nil
 }
 
-func loadOrCreateKey(path string) (*rsa.PrivateKey, error) {
-	data, err := os.ReadFile(path)
-	if err == nil {
-		block, _ := pem.Decode(data)
-		if block == nil {
-			return nil, fmt.Errorf("signing key %s is not valid PEM", path)
-		}
-		parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+func loadOrCreateKey(ctx context.Context, db Database) (*rsa.PrivateKey, error) {
+	data, _, err := db.ServiceKey(ctx, keyName)
+	if err != nil {
+		return nil, err
+	}
+	if data == nil {
+		key, err := rsa.GenerateKey(rand.Reader, keyBits)
 		if err != nil {
-			return nil, fmt.Errorf("signing key %s: %w", path, err)
+			return nil, err
 		}
-		key, ok := parsed.(*rsa.PrivateKey)
-		if !ok || key.N.BitLen() < keyBits {
-			return nil, fmt.Errorf("signing key %s is not an RSA key of at least %d bits", path, keyBits)
+		der, err := x509.MarshalPKCS8PrivateKey(key)
+		if err != nil {
+			return nil, err
 		}
-		return key, nil
+		if err := db.AddServiceKey(ctx, keyName, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), nil); err != nil {
+			return nil, err
+		}
+		// Read back: what is stored is what is used.
+		if data, _, err = db.ServiceKey(ctx, keyName); err != nil {
+			return nil, err
+		}
 	}
-	if !errors.Is(err, fs.ErrNotExist) {
-		return nil, fmt.Errorf("signing key %s: %w", path, err)
+	block, _ := pem.Decode(data)
+	if block == nil {
+		return nil, errors.New("not valid PEM")
 	}
-	key, err := rsa.GenerateKey(rand.Reader, keyBits)
+	parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes)
 	if err != nil {
 		return nil, err
 	}
-	der, err := x509.MarshalPKCS8PrivateKey(key)
-	if err != nil {
-		return nil, err
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return nil, err
-	}
-	// Temp file + rename: a crash never leaves half a key behind.
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0o600); err != nil {
-		return nil, err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		return nil, err
+	key, ok := parsed.(*rsa.PrivateKey)
+	if !ok || key.N.BitLen() < keyBits {
+		return nil, fmt.Errorf("not an RSA key of at least %d bits", keyBits)
 	}
 	return key, nil
 }
@@ -131,7 +135,7 @@ func (s *Signer) sign(claims jwt.MapClaims, role string) (string, error) {
 // ProviderToken is a client VM's access token: the gateway admits it when sub
 // and preferred_username match a party of the session's contract.
 func (s *Signer) ProviderToken(userID, name string) (string, error) {
-	return s.sign(jwt.MapClaims{"sub": userID, "preferred_username": name, "azp": vmClient}, vmRole)
+	return s.sign(jwt.MapClaims{"sub": userID, "preferred_username": name, "azp": VMClient}, vmRole)
 }
 
 // OrchestratorToken is the token for the gateway's REST API.

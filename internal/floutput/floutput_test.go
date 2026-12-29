@@ -1,15 +1,20 @@
-package floutput
+package floutput_test
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	. "github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/floutput"
+	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/memdb"
 )
+
+var ctx = context.Background()
 
 func source(model string) *Source {
 	return &Source{
@@ -27,8 +32,8 @@ func source(model string) *Source {
 }
 
 func TestSaveAndLoad(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "job-1-a")
-	v, err := Load(dir, "job-1-a")
+	db := memdb.New()
+	v, err := Load(ctx, db, "job-1-a")
 	if err != nil || v.Status != "not_found" || v.Artifact != nil || v.ModelSummary != nil {
 		t.Fatalf("empty = %+v, %v", v, err)
 	}
@@ -37,10 +42,11 @@ func TestSaveAndLoad(t *testing.T) {
 		!strings.Contains(string(b), `"model_summary":null`) || !strings.Contains(string(b), `"total":null`) {
 		t.Fatalf("empty JSON = %s", b)
 	}
-	if summaryErr, err := Save(dir, source("weights")); err != nil || summaryErr != nil {
+	saved, summaryErr, err := Save(ctx, db, "job-1-a", source("weights"))
+	if err != nil || summaryErr != nil {
 		t.Fatal(err, summaryErr)
 	}
-	v, err = Load(dir, "job-1-a")
+	v, err = Load(ctx, db, "job-1-a")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,12 +56,12 @@ func TestSaveAndLoad(t *testing.T) {
 		b, _ := json.Marshal(v)
 		t.Fatalf("view = %s", b)
 	}
-	if info, err := os.Stat(filepath.Join(dir, "model_job-1-a_round_7.pt")); err != nil || info.Mode().Perm() != 0o600 {
-		t.Fatalf("model file: %v %v", info, err)
+	a, _ := json.Marshal(saved)
+	if again, _ := json.Marshal(v); string(a) != string(again) {
+		t.Fatalf("Save returned %s, Load %s", a, again)
 	}
-	left, _ := filepath.Glob(filepath.Join(dir, ".*"))
-	if len(left) != 0 {
-		t.Fatalf("temp files left: %v", left)
+	if r, err := db.LoadResult(ctx, "job-1-a", true); err != nil || string(r.Model) != "weights" || r.ModelFile != "model_job-1-a_round_7.pt" {
+		t.Fatalf("saved model: %+v %v", r, err)
 	}
 }
 
@@ -68,24 +74,36 @@ func TestSaveFailures(t *testing.T) {
 	outside.File = "../model_job-1-a_round_7.pt"
 	noMetrics := source("weights")
 	noMetrics.Metrics = []byte(`[]`)
-	for name, src := range map[string]*Source{"short": short, "broken": broken, "path": outside, "metrics": noMetrics} {
-		dir := filepath.Join(t.TempDir(), "j")
-		if _, err := Save(dir, src); err == nil {
+	huge := source("weights")
+	huge.Size = MaxModelBytes + 1
+	for name, src := range map[string]*Source{"short": short, "broken": broken, "path": outside, "metrics": noMetrics, "too large": huge} {
+		db := memdb.New()
+		_, _, err := Save(ctx, db, "job-1-a", src)
+		if err == nil {
 			t.Errorf("%s: saved", name)
 		}
-		if v, _ := Load(dir, "job-1-a"); v.Status != "not_found" || v.Artifact != nil {
+		if name == "too large" && !strings.Contains(err.Error(), "over the limit of 256 MB") {
+			t.Errorf("%s: %v", name, err)
+		}
+		if v, _ := Load(ctx, db, "job-1-a"); v.Status != "not_found" || v.Artifact != nil {
 			t.Errorf("%s: %+v", name, v)
 		}
 	}
+	// A database that is away is a failure.
+	down := memdb.New()
+	down.SetDown(true)
+	if _, _, err := Save(ctx, down, "job-1-a", source("weights")); err == nil {
+		t.Error("saved into nothing")
+	}
 	// No summary is no failure.
-	dir := t.TempDir()
+	db := memdb.New()
 	noSummary := source("weights")
 	noSummary.Inspect = func([]byte) ([]byte, error) { return []byte("Traceback"), nil }
-	summaryErr, err := Save(dir, noSummary)
+	_, summaryErr, err := Save(ctx, db, "job-1-a", noSummary)
 	if err != nil || summaryErr == nil {
 		t.Fatal(err, summaryErr)
 	}
-	if v, _ := Load(dir, "job-1-a"); v.Status != "ready" || v.ModelSummary != nil {
+	if v, _ := Load(ctx, db, "job-1-a"); v.Status != "ready" || v.ModelSummary != nil {
 		t.Fatalf("%+v", v)
 	}
 }

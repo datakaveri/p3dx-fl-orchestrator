@@ -78,7 +78,7 @@ func roundFromDisposition(cd string) (int, bool) {
 // event, replaced in place. The returned stop cancels any in-flight request
 // and waits for the poller to exit, so no round event can land after the
 // session's final event.
-func (m *Manager) startRoundPoller(submissionID string, s *submissionState, ownerIP, sessionID string, maxRounds int) (stop func()) {
+func (m *Manager) startRoundPoller(jobID string, s *sessionState, ownerIP, sessionID string, maxRounds int) (stop func()) {
 	interval := m.roundPollInterval
 	if interval <= 0 {
 		interval = defaultRoundPollInterval
@@ -103,14 +103,11 @@ func (m *Manager) startRoundPoller(submissionID string, s *submissionState, owne
 			n, ok := m.latestRound(ctx, client, ownerIP, sessionID)
 			if !ok || n <= last || ctx.Err() != nil {
 				// The training waits without end for a client whose VM is gone.
-				if m.watcher == nil {
-					continue
-				}
 				if count, err := m.clientCount(s, ownerIP); err != nil || count >= expected {
 					whole = time.Now()
 				} else if time.Since(whole) > m.lostWait && ctx.Err() == nil {
-					log.Printf("[flauto] submission %s: %d of %d clients left and no round finished for %s", submissionID, count, expected, m.lostWait)
-					m.watcher.Ended(submissionID, ErrClientLost)
+					log.Printf("[flauto] job %s: %d of %d clients left and no round finished for %s", jobID, count, expected, m.lostWait)
+					m.watcher.Ended(jobID, ErrClientLost)
 					return
 				}
 				continue // round 0 = nothing aggregated yet
@@ -121,9 +118,7 @@ func (m *Manager) startRoundPoller(submissionID string, s *submissionState, owne
 				msg = fmt.Sprintf("Round %d complete", n)
 			}
 			m.emitReplace(s, vmsession.Event{Step: "Training round", Status: "running", Message: msg, Round: n, MaxRounds: maxRounds})
-			if m.watcher != nil {
-				m.watcher.Round(submissionID, n, maxRounds)
-			}
+			m.watcher.Round(jobID, n, maxRounds)
 		}
 	}()
 	return func() {
@@ -133,7 +128,7 @@ func (m *Manager) startRoundPoller(submissionID string, s *submissionState, owne
 }
 
 // emitReplace is emit for progress that replaces its previous event.
-func (m *Manager) emitReplace(s *submissionState, ev vmsession.Event) {
+func (m *Manager) emitReplace(s *sessionState, ev vmsession.Event) {
 	if s.ctx.Err() != nil {
 		return
 	}

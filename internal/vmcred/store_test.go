@@ -15,7 +15,7 @@ func newTestStore(ttl time.Duration) *Store {
 }
 
 func cred(id string) Credential {
-	return Credential{ID: id, SubmissionID: "sub-1", ContractID: "c1", Username: "alice", UserID: "u1"}
+	return Credential{ID: id, JobID: "job-1", ContractID: "c1", Username: "alice", UserID: "u1"}
 }
 
 func zeroed(b []byte) bool {
@@ -36,7 +36,7 @@ func TestPutClaimTakeHappyPath(t *testing.T) {
 	if !zeroed(tok) {
 		t.Fatalf("caller's token slice not wiped after Put: %q", tok)
 	}
-	meta, err := s.Claim("id1", "alice", "sub-1")
+	meta, err := s.Claim("id1", "alice", "job-1")
 	if err != nil {
 		t.Fatalf("Claim: %v", err)
 	}
@@ -68,9 +68,9 @@ func TestPutClaimTakeHappyPath(t *testing.T) {
 func TestPutRejectsMissingFieldsAndDuplicates(t *testing.T) {
 	s := newTestStore(time.Hour)
 	for name, c := range map[string]Credential{
-		"no id":         {Username: "alice", SubmissionID: "s"},
-		"no username":   {ID: "x", SubmissionID: "s"},
-		"no submission": {ID: "x", Username: "alice"},
+		"no id":       {Username: "alice", JobID: "s"},
+		"no username": {ID: "x", JobID: "s"},
+		"no job":      {ID: "x", Username: "alice"},
 	} {
 		tok := []byte(secret)
 		if err := s.Put(c, tok); err == nil {
@@ -102,8 +102,8 @@ func TestPutRejectsMissingFieldsAndDuplicates(t *testing.T) {
 
 func TestClaimMismatchDropsCredential(t *testing.T) {
 	for name, who := range map[string][2]string{
-		"wrong user":       {"mallory", "sub-1"},
-		"wrong submission": {"alice", "sub-2"},
+		"wrong user": {"mallory", "job-1"},
+		"wrong job":  {"alice", "job-2"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := newTestStore(time.Hour)
@@ -117,7 +117,7 @@ func TestClaimMismatchDropsCredential(t *testing.T) {
 			if !zeroed(stored) {
 				t.Fatalf("token not wiped on mismatch")
 			}
-			if _, err := s.Claim("id1", "alice", "sub-1"); !errors.Is(err, ErrUnknown) {
+			if _, err := s.Claim("id1", "alice", "job-1"); !errors.Is(err, ErrUnknown) {
 				t.Fatalf("credential should be gone after mismatch; got %v", err)
 			}
 		})
@@ -126,16 +126,16 @@ func TestClaimMismatchDropsCredential(t *testing.T) {
 
 func TestClaimTwiceAndUnknown(t *testing.T) {
 	s := newTestStore(time.Hour)
-	if _, err := s.Claim("nope", "alice", "sub-1"); !errors.Is(err, ErrUnknown) {
+	if _, err := s.Claim("nope", "alice", "job-1"); !errors.Is(err, ErrUnknown) {
 		t.Fatalf("want ErrUnknown, got %v", err)
 	}
 	if err := s.Put(cred("id1"), []byte(secret)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Claim("id1", "alice", "sub-1"); err != nil {
+	if _, err := s.Claim("id1", "alice", "job-1"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Claim("id1", "alice", "sub-1"); !errors.Is(err, ErrClaimed) {
+	if _, err := s.Claim("id1", "alice", "job-1"); !errors.Is(err, ErrClaimed) {
 		t.Fatalf("want ErrClaimed, got %v", err)
 	}
 }
@@ -152,7 +152,7 @@ func TestTakeBeforeClaim(t *testing.T) {
 		t.Fatalf("want ErrNotTaken, got %v", err)
 	}
 	// Still present and claimable afterwards.
-	if _, err := s.Claim("id1", "alice", "sub-1"); err != nil {
+	if _, err := s.Claim("id1", "alice", "job-1"); err != nil {
 		t.Fatalf("Claim after early Take: %v", err)
 	}
 }
@@ -222,7 +222,7 @@ func TestNewStore(t *testing.T) {
 	if err := s.Put(cred("id1"), []byte(secret)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Claim("id1", "alice", "sub-1"); err != nil {
+	if _, err := s.Claim("id1", "alice", "job-1"); err != nil {
 		t.Fatal(err)
 	}
 }

@@ -1,6 +1,6 @@
-// Package fljob is an FL job taken from the queue (queue mode): reading the
-// message gov_layer sends, keeping the job on disk, and answering from that
-// saved job what the rest of the service asks gov_layer in the other mode.
+// Package fljob is an FL job taken from the queue: reading the message
+// gov_layer sends, keeping the job, and answering from that saved job
+// what the rest of the service needs to know about its contract.
 package fljob
 
 import (
@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/flauto"
-	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/govclient"
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/provisioning"
 )
 
@@ -166,7 +165,7 @@ func Parse(body []byte, messageID string, now time.Time) (*Job, error) {
 	return j, nil
 }
 
-func settingsFrom(config map[string]any) (govclient.FLRunConfig, bool) {
+func settingsFrom(config map[string]any) (flauto.FLRunConfig, bool) {
 	ok := true
 	number := func(key string) float64 {
 		n, isNumber := config[key].(float64)
@@ -181,7 +180,7 @@ func settingsFrom(config map[string]any) (govclient.FLRunConfig, bool) {
 		}
 		return int(n)
 	}
-	s := govclient.FLRunConfig{
+	s := flauto.FLRunConfig{
 		NumRounds:    whole("numRounds"),
 		LocalEpochs:  whole("localEpochs"),
 		LearningRate: number("learningRate"),

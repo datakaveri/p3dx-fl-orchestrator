@@ -2,10 +2,10 @@
 // `terraform apply` on a freshly created session VM:
 //
 //   - server VM ("Securing gateway"): read the gateway's CSR (its key was
-//     generated on the VM and never leaves it), get it signed by gov_layer,
+//     generated on the VM and never leaves it), get it signed by the orchestrator's CA,
 //     write the certificate + authorized parties, start the gateway;
 //   - client VM ("Connecting to the session"): point the sidecar at this
-//     submission's gateway and write the provider's VM credential.
+//     job's gateway and write the provider's VM credential.
 //
 // Everything reaches the VM over SSH. Secrets go ONLY through the SSH
 // session's stdin — never on a command line (visible in ps), in terraform

@@ -11,37 +11,20 @@ const Workload = "fl"
 var slugRe = regexp.MustCompile(`[^a-z0-9]+`)
 var trimDashRe = regexp.MustCompile(`^-+|-+$`)
 
-// VMName is the name a run's VM gets. A submission's VMs are all named
-// p3dx-fl-<first 10 chars of the submission id, minus "gov-" and dashes> so
-// a VM in anyone's Azure portal is traceable to its FL session; the
-// client-chosen vmName is ignored then. A job id ("job-<millis>-<random>")
-// uses its last 10 characters instead: its first 10 are the same for every
-// job within ~17 minutes. Without a submission it falls back to
-// slugify(vmName), else the username.
-func VMName(submissionID, vmName, username string) string {
-	if submissionID != "" {
-		id := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(submissionID), "gov-"))
-		isJob := strings.HasPrefix(id, "job-")
-		id = slugRe.ReplaceAllString(id, "") // drops the dashes (and anything else non-alphanumeric)
-		if len(id) > 10 {
-			if isJob {
-				id = id[len(id)-10:]
-			} else {
-				id = id[:10]
-			}
-		}
-		if id != "" {
-			return "p3dx-fl-" + id
-		}
+// VMName is the name a job's VMs get: p3dx-fl-<last 10 chars of the job id,
+// dashes dropped>, so a VM in anyone's Azure portal is traceable to its FL
+// session. A job id ("job-<millis>-<random>") is told apart by its end: its
+// first 10 characters are the same for every job within ~17 minutes.
+func VMName(jobID string) string {
+	id := slugRe.ReplaceAllString(strings.ToLower(jobID), "") // drops the dashes (and anything else non-alphanumeric)
+	if len(id) > 10 {
+		id = id[len(id)-10:]
 	}
-	if strings.TrimSpace(vmName) != "" {
-		return slugify(vmName)
-	}
-	return slugify(username)
+	return "p3dx-fl-" + id
 }
 
 // InstanceKey tells apart the VMs of runs that share a VM name: each
-// provider of one submission gets their own, the server VM ("user" role)
+// provider of one job gets their own, the server VM ("user" role)
 // none. At most 16 chars, matching terraform's instance_key validation.
 // Teardown maps a provider's state key back to their username with it.
 func InstanceKey(role, username string) string {

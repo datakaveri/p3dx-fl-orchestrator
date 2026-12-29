@@ -6,21 +6,17 @@ import (
 )
 
 func TestVMName(t *testing.T) {
-	for _, tc := range []struct{ sub, vmName, user, want string }{
-		{"gov-1a2b3c4d-5e6f-7a8b-9c0d-112233445566", "ignored", "alice", "p3dx-fl-1a2b3c4d5e"},
-		{"GOV-1A2B3C4D-5E6F", "", "alice", "p3dx-fl-gov1a2b3c4"}, // only a lowercase gov- prefix is the gov_layer one
-		{"abc-de", "", "alice", "p3dx-fl-abcde"},
-		{"", "My VM", "alice", "my-vm"},
-		{"", "  ", "Alice.Smith", "alice-smith"},
-		{"", "", "", "participant"},
-		{"---", "My VM", "alice", "my-vm"}, // nothing usable in the submission id
+	for _, tc := range []struct{ job, want string }{
+		{"job-1760000000000-abc123def", "p3dx-fl-0abc123def"},
+		{"JOB-1760000000000-ABC123DEF", "p3dx-fl-0abc123def"},
+		{"job-a", "p3dx-fl-joba"},
 	} {
-		got := VMName(tc.sub, tc.vmName, tc.user)
+		got := VMName(tc.job)
 		if got != tc.want {
-			t.Errorf("VMName(%q, %q, %q) = %q, want %q", tc.sub, tc.vmName, tc.user, got, tc.want)
+			t.Errorf("VMName(%q) = %q, want %q", tc.job, got, tc.want)
 		}
 		if !participantNameRe.MatchString(got) {
-			t.Errorf("VMName(%q, ...) = %q fails terraform's participant_name validation", tc.sub, got)
+			t.Errorf("VMName(%q) = %q fails terraform's participant_name validation", tc.job, got)
 		}
 	}
 }

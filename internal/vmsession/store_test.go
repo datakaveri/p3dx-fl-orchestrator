@@ -1,25 +1,27 @@
-package vmsession
+package vmsession_test
 
 import (
+	"context"
 	"encoding/json"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/memdb"
+	. "github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/vmsession"
 )
 
 func TestListRunsFiltering(t *testing.T) {
 	s := NewStore()
-	own := s.CreateRun(RunInfo{Username: "alice", Role: "data-provider", SubmissionID: "gov-1", VMName: "p3dx-fl-1"})
+	own := s.CreateRun(RunInfo{Username: "alice", Role: "data-provider", JobID: "gov-1", VMName: "p3dx-fl-1"})
 	time.Sleep(2 * time.Millisecond)
-	ownerOf := s.CreateRun(RunInfo{Username: "operator", Role: "user", SubmissionID: "gov-1", VMName: "p3dx-fl-1", OutputOwner: "alice"})
+	ownerOf := s.CreateRun(RunInfo{Username: "operator", Role: "user", JobID: "gov-1", VMName: "p3dx-fl-1", OutputOwner: "alice"})
 	time.Sleep(2 * time.Millisecond)
-	ownOther := s.CreateRun(RunInfo{Username: "alice", Role: "user", SubmissionID: "gov-2"})
+	ownOther := s.CreateRun(RunInfo{Username: "alice", Role: "user", JobID: "gov-2"})
 	// Not alice's: someone else's provider run naming alice as output owner
 	// (OutputOwner only counts on a server VM run), and an unrelated run.
-	s.CreateRun(RunInfo{Username: "bob", Role: "data-provider", SubmissionID: "gov-1", OutputOwner: "alice"})
-	s.CreateRun(RunInfo{Username: "operator", Role: "user", SubmissionID: "gov-1", OutputOwner: "carol"})
+	s.CreateRun(RunInfo{Username: "bob", Role: "data-provider", JobID: "gov-1", OutputOwner: "alice"})
+	s.CreateRun(RunInfo{Username: "operator", Role: "user", JobID: "gov-1", OutputOwner: "carol"})
 
 	tokens := func(runs []RunSummary) []string {
 		out := []string{}
@@ -33,8 +35,8 @@ func TestListRunsFiltering(t *testing.T) {
 		want            []string
 	}{
 		{"all of alice's, newest first", "alice", "", []string{ownOther, ownerOf, own}},
-		{"one submission", "alice", "gov-1", []string{ownerOf, own}},
-		{"unknown submission", "alice", "gov-9", []string{}},
+		{"one job", "alice", "gov-1", []string{ownerOf, own}},
+		{"unknown job", "alice", "gov-9", []string{}},
 		{"operator sees own", "operator", "gov-1", nil}, // checked by length below
 		{"no username", "", "", []string{}},
 	} {
@@ -52,14 +54,14 @@ func TestListRunsFiltering(t *testing.T) {
 		})
 	}
 	r := s.ListRuns("alice", "gov-1")[0]
-	if r.Role != "user" || r.SubmissionID != "gov-1" || r.VMName != "p3dx-fl-1" || r.Status != "idle" || r.CreatedAt.IsZero() {
+	if r.Role != "user" || r.JobID != "gov-1" || r.VMName != "p3dx-fl-1" || r.Status != "idle" || r.CreatedAt.IsZero() {
 		t.Fatalf("summary = %+v", r)
 	}
 }
 
 func TestReplaceEvent(t *testing.T) {
 	s := NewStore()
-	tok := s.CreateToken("u", "user")
+	tok := s.CreateRun(RunInfo{Username: "u", Role: "user"})
 	s.AppendEvent(tok, "Starting FL session", "", "ok", "")
 	before, _ := s.Get(tok)
 	s.ReplaceEvent(tok, Event{Step: "Training round", Status: "running", Message: "Round 1 of 3 complete", Round: 1, MaxRounds: 3})
@@ -84,28 +86,25 @@ func TestReplaceEvent(t *testing.T) {
 	}
 }
 
-func TestPersistenceRoundTrip(t *testing.T) {
-	dir := t.TempDir()
-	s, err := NewPersistentStore(dir, 0)
+// open is a store on db, as a start of the service makes it.
+func open(t *testing.T, db *memdb.DB, retention time.Duration, keep ...func(string) bool) *Store {
+	t.Helper()
+	s, err := NewPersistentStore(context.Background(), db, retention, keep...)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ready := s.CreateRun(RunInfo{Username: "alice", Role: "user", SubmissionID: "gov-1", VMName: "p3dx-fl-1", OutputOwner: "owner"})
+	return s
+}
+
+func TestPersistenceRoundTrip(t *testing.T) {
+	db := memdb.New()
+	s := open(t, db, 0)
+	ready := s.CreateRun(RunInfo{Username: "alice", Role: "user", JobID: "gov-1", VMName: "p3dx-fl-1", OutputOwner: "owner"})
 	s.AppendEvent(ready, "Creating VM", "", "done", "VM created")
 	s.ReplaceEvent(ready, Event{Step: "Training round", Status: "running", Round: 4, MaxRounds: 10})
-	deploySh := s.CreateToken("bob", "data-provider")
+	nameless := s.CreateRun(RunInfo{Username: "bob", Role: "data-provider"})
 
-	if _, err := os.Stat(filepath.Join(dir, fileName(ready))); err != nil {
-		t.Fatalf("run not persisted: %v", err)
-	}
-	if tmps, _ := filepath.Glob(filepath.Join(dir, "*.tmp")); len(tmps) != 0 {
-		t.Fatalf("temp files left behind: %v", tmps)
-	}
-
-	s2, err := NewPersistentStore(dir, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
+	s2 := open(t, db, 0)
 	snap, ok := s2.Get(ready)
 	if !ok || !snap.VMReady || snap.Status != "running" || len(snap.Events) != 2 || snap.Events[1].Round != 4 {
 		t.Fatalf("reloaded = %+v, %v", snap, ok)
@@ -114,28 +113,24 @@ func TestPersistenceRoundTrip(t *testing.T) {
 	if len(runs) != 1 || runs[0].Token != ready || runs[0].VMName != "p3dx-fl-1" {
 		t.Fatalf("reloaded runs = %+v", runs)
 	}
-	if snap, ok := s2.Get(deploySh); !ok || snap.Status != "idle" {
-		t.Fatalf("idle deploy.sh token not kept as-is: %+v", snap)
-	}
-	if got := s2.Resumable(); len(got) != 1 || got[ready] != "gov-1" {
-		t.Fatalf("Resumable = %v", got)
+	if snap, ok := s2.Get(nameless); !ok || snap.Status != "idle" {
+		t.Fatalf("idle run without a VM not kept as-is: %+v", snap)
 	}
 	// Later changes still persist after a reload.
 	s2.AppendEvent(ready, "FL session", "", "done", "finished")
-	s3, _ := NewPersistentStore(dir, 0)
-	if snap, _ := s3.Get(ready); snap.Status != "done" {
+	if snap, _ := open(t, db, 0).Get(ready); snap.Status != "done" {
 		t.Fatalf("post-reload change not persisted: %+v", snap)
 	}
 }
 
 func TestRestartMarksProvisioningRunsFailed(t *testing.T) {
-	dir := t.TempDir()
-	s, _ := NewPersistentStore(dir, 0)
-	mid := s.CreateRun(RunInfo{Username: "alice", Role: "data-provider", SubmissionID: "gov-1", VMName: "p3dx-fl-1"})
+	db := memdb.New()
+	s := open(t, db, 0)
+	mid := s.CreateRun(RunInfo{Username: "alice", Role: "data-provider", JobID: "gov-1", VMName: "p3dx-fl-1"})
 	s.AppendEvent(mid, "Terraform init", "", "running", "")
-	early := s.CreateRun(RunInfo{Username: "alice", Role: "data-provider", SubmissionID: "gov-1", VMName: "p3dx-fl-1"})
+	early := s.CreateRun(RunInfo{Username: "alice", Role: "data-provider", JobID: "gov-1", VMName: "p3dx-fl-1"})
 
-	s2, _ := NewPersistentStore(dir, 0)
+	s2 := open(t, db, 0)
 	for _, tok := range []string{mid, early} {
 		snap, _ := s2.Get(tok)
 		last := snap.Events[len(snap.Events)-1]
@@ -143,109 +138,77 @@ func TestRestartMarksProvisioningRunsFailed(t *testing.T) {
 			t.Fatalf("restart not marked: %+v", snap)
 		}
 	}
-	if got := s2.Resumable(); len(got) != 0 {
-		t.Fatalf("killed runs re-registered for FL events: %v", got)
-	}
 	// The mark is persisted, and not repeated on the next restart.
-	s3, _ := NewPersistentStore(dir, 0)
-	if snap, _ := s3.Get(mid); snap.Status != "error" || len(snap.Events) != 2 {
+	if snap, _ := open(t, db, 0).Get(mid); snap.Status != "error" || len(snap.Events) != 2 {
 		t.Fatalf("after second restart: %+v", snap)
 	}
 }
 
 func TestRetention(t *testing.T) {
-	dir := t.TempDir()
-	s, _ := NewPersistentStore(dir, time.Hour)
-	old := s.CreateToken("alice", "user")
-	// Age the run on disk past the retention.
-	path := filepath.Join(dir, fileName(old))
-	raw, _ := os.ReadFile(path)
-	var sess Session
-	_ = json.Unmarshal(raw, &sess)
-	sess.UpdatedAt = time.Now().Add(-2 * time.Hour)
-	raw, _ = json.Marshal(sess)
-	_ = os.WriteFile(path, raw, 0o600)
-	// Junk in the directory is ignored.
-	_ = os.WriteFile(filepath.Join(dir, "not-a-token.json"), []byte("{"), 0o600)
-	_ = os.WriteFile(filepath.Join(dir, strings.Repeat("a", 48)+".json"), []byte("{"), 0o600)
-
-	s2, err := NewPersistentStore(dir, time.Hour)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := s2.Get(old); ok {
+	db := memdb.New()
+	old := open(t, db, time.Hour).CreateRun(RunInfo{Username: "alice", Role: "user"})
+	// Age the saved run past the retention.
+	db.Do(func(d *memdb.DB) {
+		run := d.Runs[old]
+		run.UpdatedAt = time.Now().Add(-2 * time.Hour)
+		d.Runs[old] = run
+	})
+	if _, ok := open(t, db, time.Hour).Get(old); ok {
 		t.Fatal("expired run loaded")
 	}
-	if _, err := os.Stat(path); !os.IsNotExist(err) {
-		t.Fatal("expired run file not removed")
-	}
+	db.Do(func(d *memdb.DB) {
+		if len(d.Runs) != 0 {
+			t.Fatal("expired run not removed")
+		}
+	})
 }
 
-func TestPersistedFilesAreHashedAndPrivate(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "runs")
-	s, err := NewPersistentStore(dir, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tok := s.CreateToken("alice", "user")
-	if _, err := os.Stat(filepath.Join(dir, tok+".json")); !os.IsNotExist(err) {
-		t.Fatal("run file named by raw token")
-	}
-	if fi, err := os.Stat(dir); err != nil || fi.Mode().Perm() != 0o700 {
-		t.Fatalf("dir perms: %v %v", fi, err)
-	}
-	if fi, err := os.Stat(filepath.Join(dir, fileName(tok))); err != nil || fi.Mode().Perm() != 0o600 {
-		t.Fatalf("file perms: %v %v", fi, err)
-	}
+func TestCanAccess(t *testing.T) {
+	s := open(t, memdb.New(), 0)
+	tok := s.CreateRun(RunInfo{Username: "alice", Role: "user"})
 	if !s.CanAccess(tok, "alice") || s.CanAccess(tok, "bob") || s.CanAccess(tok, "") {
 		t.Fatal("CanAccess wrong")
 	}
 }
 
-func TestLegacyTokenNamedFilesMigrate(t *testing.T) {
-	dir := t.TempDir()
-	tok := strings.Repeat("ab", 24)
-	sess := Session{Username: "alice", Role: "user", SubmissionID: "gov-1", Status: "done", VMReady: true,
-		Events: []Event{}, CreatedAt: time.Now(), UpdatedAt: time.Now()}
-	raw, _ := json.Marshal(sess)
-	old := filepath.Join(dir, tok+".json")
-	_ = os.WriteFile(old, raw, 0o644)
-
-	s, err := NewPersistentStore(dir, 0)
-	if err != nil {
-		t.Fatal(err)
+// A database that is away loses nothing: memory is the truth, and the newest
+// state is saved once it is back.
+func TestSavedOnceTheDatabaseIsBack(t *testing.T) {
+	db := memdb.New()
+	s := open(t, db, 0)
+	tok := s.CreateRun(RunInfo{Username: "alice", Role: "user", JobID: "job-1"})
+	db.SetDown(true)
+	s.AppendEvent(tok, "Azure access", "", "running", "one")
+	s.AppendEvent(tok, "Azure access", "", "running", "two")
+	late := s.CreateRun(RunInfo{Username: "bob", Role: "data-provider", JobID: "job-1"})
+	if snap, _ := s.Get(tok); len(snap.Events) != 2 {
+		t.Fatalf("in memory: %+v", snap)
 	}
-	if snap, ok := s.Get(tok); !ok || snap.Status != "done" {
-		t.Fatalf("legacy run not loaded: %+v %v", snap, ok)
+	db.SetDown(false)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if left := s.Flush(ctx); left != 0 {
+		t.Fatalf("%d runs unsaved", left)
 	}
-	if _, err := os.Stat(old); !os.IsNotExist(err) {
-		t.Fatal("legacy file not removed")
+	again := open(t, db, 0, func(string) bool { return true })
+	if snap, ok := again.Get(tok); !ok || len(snap.Events) != 2 || snap.Events[1].Message != "two" {
+		t.Fatalf("saved: %+v", snap)
 	}
-	if fi, err := os.Stat(filepath.Join(dir, fileName(tok))); err != nil || fi.Mode().Perm() != 0o600 {
-		t.Fatalf("migrated file: %v %v", fi, err)
-	}
-	s2, _ := NewPersistentStore(dir, 0)
-	if _, ok := s2.Get(tok); !ok || len(s2.Resumable()) != 1 {
-		t.Fatal("migrated run not resumable after reload")
+	if _, ok := again.Get(late); !ok {
+		t.Fatal("a run made while the database was away is lost")
 	}
 }
 
-// A run of a submission that carries on over a restart is not marked failed.
+// A run of a job that carries on over a restart is not marked failed.
 func TestRestartKeepsRunsThatCarryOn(t *testing.T) {
-	dir := t.TempDir()
-	s, err := NewPersistentStore(dir, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	carries := s.CreateRun(RunInfo{Username: "a", Role: "user", SubmissionID: "job-1", VMName: "vm"})
-	dies := s.CreateRun(RunInfo{Username: "a", Role: "user", SubmissionID: "job-2", VMName: "vm"})
+	db := memdb.New()
+	s := open(t, db, 0)
+	carries := s.CreateRun(RunInfo{Username: "a", Role: "user", JobID: "job-1", VMName: "vm"})
+	dies := s.CreateRun(RunInfo{Username: "a", Role: "user", JobID: "job-2", VMName: "vm"})
 	s.AppendEvent(carries, "Azure access", "", "running", "waiting")
 	s.AppendEvent(dies, "Azure access", "", "running", "waiting")
 
-	again, err := NewPersistentStore(dir, 0, func(id string) bool { return id == "job-1" })
-	if err != nil {
-		t.Fatal(err)
-	}
+	again := open(t, db, 0, func(id string) bool { return id == "job-1" })
 	kept, _ := again.Get(carries)
 	lost, _ := again.Get(dies)
 	if kept.Status != "running" || len(kept.Events) != 1 || lost.Status != "error" || len(lost.Events) != 2 {
@@ -255,18 +218,15 @@ func TestRestartKeepsRunsThatCarryOn(t *testing.T) {
 
 // A failed run stays failed, also after the clean-up's "done" and a restart.
 func TestFailLatchesTheStatus(t *testing.T) {
-	dir := t.TempDir()
-	s, err := NewPersistentStore(dir, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	run := s.CreateRun(RunInfo{Username: "a", Role: "user", SubmissionID: "job-1", VMName: "vm"})
+	db := memdb.New()
+	s := open(t, db, 0)
+	run := s.CreateRun(RunInfo{Username: "a", Role: "user", JobID: "job-1", VMName: "vm"})
 	if !s.Fail(run, "Starting", "no access") || s.Fail("unknown", "x", "y") {
 		t.Fatal("Fail")
 	}
 	s.AppendEvent(run, "Cleanup", "", "running", "deleting")
 	s.AppendEvent(run, "Cleanup", "", "done", "deleted")
-	for _, store := range []*Store{s, func() *Store { again, _ := NewPersistentStore(dir, 0); return again }()} {
+	for _, store := range []*Store{s, open(t, db, 0)} {
 		if got, _ := store.Get(run); got.Status != "error" || len(got.Events) != 3 || !got.VMReady {
 			t.Fatalf("run = %+v", got)
 		}

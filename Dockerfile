@@ -12,10 +12,10 @@ FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates openssh-client \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10002 --home-dir /app orch
-# Service root = working directory: state/ (gateway CA, runs, teardown, FL output) lives here.
+# Nothing is kept here: everything is in the database (DATABASE_URL).
 WORKDIR /app
 COPY --from=build /out/p3dx-fl-orchestrator /app/bin/p3dx-fl-orchestrator
-RUN mkdir -p /app/state && chown -R orch:orch /app
+RUN chown -R orch:orch /app
 USER orch
 ENV HOME=/app PORT=3002
 EXPOSE 3002

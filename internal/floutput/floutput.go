@@ -1,25 +1,18 @@
 // Package floutput keeps finished FL sessions' results (the final model, its
-// metrics and a layer summary) on disk and reads them back. The reading side
+// metrics and a layer summary) in the database and reads them back. The reading side
 // and its JSON shape are moved from gov_layer (GET /fl-output/{id}).
-//
-// One directory per job:
-//
-//	model_<sid>_round_<N>.<ext>   the final global model
-//	metrics.json                  flo_server's metrics; written last, so its presence means "complete"
-//	model_summary.json            inspect_model.py's output, when it worked
 package floutput
 
 import (
+	"bytes"
+	"context"
 	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"math"
-	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -32,10 +25,32 @@ import (
 //go:embed inspect_model.py
 var InspectScript []byte
 
-const (
-	metricsFile = "metrics.json"
-	summaryFile = "model_summary.json"
-)
+// MaxModelBytes is the largest model that can be saved.
+const MaxModelBytes = 256 << 20
+
+// Result is one job's saved result. It is saved whole, so that one there is
+// complete.
+type Result struct {
+	JobID     string
+	ModelFile string
+	Model     []byte // left out when only the result is viewed
+	Size      int64
+	Round     int
+	Metrics   []byte // JSON object
+	Summary   []byte // JSON, nil when there is none
+	FetchedAt time.Time
+}
+
+// ErrNotStored: the result was read, but the database did not take it.
+var ErrNotStored = errors.New("the database did not take the result")
+
+// Database is where the results are kept.
+type Database interface {
+	SaveResult(ctx context.Context, r Result) error
+	// LoadResult returns the job's result, nil if there is none. Without
+	// withModel the model's bytes are not read.
+	LoadResult(ctx context.Context, jobID string, withModel bool) (*Result, error)
+}
 
 // Source is a finished session's result, still on its server VM.
 type Source struct {
@@ -45,6 +60,14 @@ type Source struct {
 	Size    int64
 	Stream  func(w io.Writer) error             // copies the model
 	Inspect func(script []byte) ([]byte, error) // runs script against the model
+	Cleanup func()                              // what Close does, may be nil
+}
+
+// Close removes what was made to reach the VM.
+func (s *Source) Close() {
+	if s.Cleanup != nil {
+		s.Cleanup()
+	}
 }
 
 // Round is one round's validation metrics.
@@ -79,58 +102,51 @@ type View struct {
 	ModelSummary json.RawMessage `json:"model_summary"`
 }
 
-// Save stores src in dir: each file through a temp file and a rename. The
-// model summary is best effort; its error is returned apart.
-func Save(dir string, src *Source) (summaryErr, err error) {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, err
-	}
+// Save stores src as the job's result and returns how it reads. The model
+// summary is best effort; its error is returned apart.
+func Save(ctx context.Context, db Database, jobID string, src *Source) (view *View, summaryErr, err error) {
 	if src.File != filepath.Base(src.File) || strings.HasPrefix(src.File, ".") {
-		return nil, fmt.Errorf("unexpected model file name %q", src.File)
+		return nil, nil, fmt.Errorf("unexpected model file name %q", src.File)
 	}
 	var metrics map[string]any
 	if err := json.Unmarshal(src.Metrics, &metrics); err != nil || metrics == nil {
-		return nil, errors.New("metrics are not a JSON object")
+		return nil, nil, errors.New("metrics are not a JSON object")
 	}
-	err = writeAtomic(dir, src.File, func(w io.Writer) error {
-		c := &counter{w: w}
-		if err := src.Stream(c); err != nil {
-			return fmt.Errorf("read model: %w", err)
-		}
-		if c.n != src.Size {
-			return fmt.Errorf("read model: got %d bytes, expected %d", c.n, src.Size)
-		}
-		return nil
-	})
+	if src.Size > MaxModelBytes {
+		return nil, nil, fmt.Errorf("the model is %d bytes, over the limit of %d MB", src.Size, MaxModelBytes>>20)
+	}
+	model := bytes.NewBuffer(make([]byte, 0, max(src.Size, 0)))
+	c := &counter{w: model}
+	if err := src.Stream(c); err != nil {
+		return nil, nil, fmt.Errorf("read model: %w", err)
+	}
+	if c.n != src.Size {
+		return nil, nil, fmt.Errorf("read model: got %d bytes, expected %d", c.n, src.Size)
+	}
+	r := Result{JobID: jobID, ModelFile: src.File, Model: model.Bytes(), Size: c.n, Round: src.Round,
+		FetchedAt: time.Now().UTC()}
+	if src.Inspect != nil {
+		r.Summary, summaryErr = inspect(src)
+	}
+	metrics["fetched_at"] = r.FetchedAt.Format(time.RFC3339)
+	if r.Metrics, err = json.Marshal(metrics); err != nil {
+		return nil, summaryErr, err
+	}
+	if err := db.SaveResult(ctx, r); err != nil {
+		return nil, summaryErr, fmt.Errorf("%w: %w", ErrNotStored, err)
+	}
+	return viewOf(jobID, &r), summaryErr, nil
+}
+
+func inspect(src *Source) ([]byte, error) {
+	out, err := src.Inspect(InspectScript)
 	if err != nil {
 		return nil, err
 	}
-	if src.Inspect != nil {
-		summaryErr = saveSummary(dir, src)
-	}
-	metrics["fetched_at"] = time.Now().UTC().Format(time.RFC3339)
-	out, err := json.Marshal(metrics)
-	if err != nil {
-		return summaryErr, err
-	}
-	return summaryErr, writeAtomic(dir, metricsFile, func(w io.Writer) error {
-		_, err := w.Write(out)
-		return err
-	})
-}
-
-func saveSummary(dir string, src *Source) error {
-	out, err := src.Inspect(InspectScript)
-	if err != nil {
-		return err
-	}
 	if !json.Valid(out) {
-		return errors.New("the model inspector returned invalid JSON")
+		return nil, errors.New("the model inspector returned invalid JSON")
 	}
-	return writeAtomic(dir, summaryFile, func(w io.Writer) error {
-		_, err := w.Write(out)
-		return err
-	})
+	return out, nil
 }
 
 type counter struct {
@@ -139,74 +155,33 @@ type counter struct {
 }
 
 func (c *counter) Write(p []byte) (int, error) {
+	if c.n+int64(len(p)) > MaxModelBytes {
+		return 0, fmt.Errorf("the model is over the limit of %d MB", MaxModelBytes>>20)
+	}
 	n, err := c.w.Write(p)
 	c.n += int64(n)
 	return n, err
 }
 
-func writeAtomic(dir, name string, write func(io.Writer) error) error {
-	tmp, err := os.CreateTemp(dir, "."+name+".*.tmp")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmp.Name())
-	err = write(tmp)
-	if cerr := tmp.Close(); err == nil {
-		err = cerr
-	}
-	if err != nil {
-		return err
-	}
-	return os.Rename(tmp.Name(), filepath.Join(dir, name))
-}
-
-var modelRe = regexp.MustCompile(`^model_(.+)_round_(\d+)\.[A-Za-z0-9]+$`)
-
-// Model returns the stored model of session sid in dir, or nil.
-func Model(dir, sid string) (*Artifact, int, error) {
-	entries, err := os.ReadDir(dir)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, 0, nil
-	}
-	if err != nil {
-		return nil, 0, err
-	}
-	var best *Artifact
-	bestRound := -1
-	for _, e := range entries {
-		m := modelRe.FindStringSubmatch(e.Name())
-		if e.IsDir() || m == nil || m[1] != sid {
-			continue
-		}
-		round, _ := strconv.Atoi(m[2])
-		info, err := e.Info()
-		if err != nil || round <= bestRound {
-			continue
-		}
-		bestRound = round
-		best = &Artifact{File: e.Name(), SizeBytes: info.Size(), ModifiedAt: info.ModTime().UTC().Format(time.RFC3339)}
-	}
-	if best == nil {
-		return nil, 0, nil
-	}
-	return best, bestRound, nil
-}
-
-// Load reads what Save stored for session sid; a dir without it is a
-// "not_found" view.
-func Load(dir, sid string) (*View, error) {
-	v := &View{Status: "not_found", SessionID: sid, PerRound: []Round{}}
-	model, modelRound, err := Model(dir, sid)
+// Load reads the result saved for job sid; a job without one is a "not_found"
+// view.
+func Load(ctx context.Context, db Database, sid string) (*View, error) {
+	r, err := db.LoadResult(ctx, sid, false)
 	if err != nil {
 		return nil, err
+	}
+	return viewOf(sid, r), nil
+}
+
+// viewOf is what a result (nil: none) reads as.
+func viewOf(sid string, r *Result) *View {
+	v := &View{Status: "not_found", SessionID: sid, PerRound: []Round{}}
+	if r == nil {
+		return v
 	}
 	var metrics map[string]any
-	if b, err := os.ReadFile(filepath.Join(dir, metricsFile)); err == nil {
-		if err := json.Unmarshal(b, &metrics); err != nil {
-			metrics = nil
-		}
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return nil, err
+	if err := json.Unmarshal(r.Metrics, &metrics); err != nil {
+		metrics = nil
 	}
 	if metrics != nil {
 		v.PerRound = perRound(metrics)
@@ -227,18 +202,15 @@ func Load(dir, sid string) (*View, error) {
 			v.FetchedAt = &at
 		}
 	}
-	v.Rounds.Done = len(v.PerRound)
-	if model != nil {
-		v.Rounds.Done = max(v.Rounds.Done, modelRound)
-		v.Artifact = model
-	}
-	if metrics != nil && model != nil {
+	v.Rounds.Done = max(len(v.PerRound), r.Round)
+	v.Artifact = &Artifact{File: r.ModelFile, SizeBytes: r.Size, ModifiedAt: r.FetchedAt.UTC().Format(time.RFC3339)}
+	if metrics != nil {
 		v.Status = "ready"
 	}
-	if b, err := os.ReadFile(filepath.Join(dir, summaryFile)); err == nil && json.Valid(b) {
-		v.ModelSummary = b
+	if json.Valid(r.Summary) {
+		v.ModelSummary = r.Summary
 	}
-	return v, nil
+	return v
 }
 
 // number reads a metric value leniently: a number, a numeric string, or a

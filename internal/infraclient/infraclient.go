@@ -193,17 +193,17 @@ func (c *Client) do(ctx context.Context, method, path string, in, out any) error
 
 // jobStarted is the 202 reply of both create and destroy.
 type jobStarted struct {
-	JobID          string `json:"jobId"`
+	InfraJobID     string `json:"jobId"`
 	AlreadyRunning bool   `json:"alreadyRunning"`
 }
 
 // CreateDeployment starts a terraform apply and returns its job id. When a
 // job for the same deployment is already running, that job's id is returned
 // with alreadyRunning set (it was started with another caller's SSH key).
-func (c *Client) CreateDeployment(ctx context.Context, req CreateRequest) (jobID string, alreadyRunning bool, err error) {
+func (c *Client) CreateDeployment(ctx context.Context, req CreateRequest) (infraJobID string, alreadyRunning bool, err error) {
 	var out jobStarted
 	err = c.do(ctx, http.MethodPost, "/deployments", req, &out)
-	return out.JobID, out.AlreadyRunning, err
+	return out.InfraJobID, out.AlreadyRunning, err
 }
 
 // Destroy starts a terraform destroy (or, with planOnly, `plan -destroy`)
@@ -213,7 +213,7 @@ func (c *Client) Destroy(ctx context.Context, workload, name, stateKey string, p
 	err := c.do(ctx, http.MethodPost, "/deployments/destroy", map[string]any{
 		"workload": workload, "name": name, "stateKey": stateKey, "planOnly": planOnly,
 	}, &out)
-	return out.JobID, err
+	return out.InfraJobID, err
 }
 
 // ListDeployments returns the real (non-dry-run) VMs under one name.
@@ -277,10 +277,10 @@ const maxPollFailures = 5
 // Wait polls the job until it leaves "running", handing each new event to
 // onEvent (may be nil). The returned job is the final snapshot; the error is
 // the job's own failure (see Job.Err) or a polling failure.
-func (c *Client) Wait(ctx context.Context, jobID string, onEvent func(Event)) (*Job, error) {
+func (c *Client) Wait(ctx context.Context, infraJobID string, onEvent func(Event)) (*Job, error) {
 	after, failures := 0, 0
 	for {
-		job, err := c.Job(ctx, jobID, after)
+		job, err := c.Job(ctx, infraJobID, after)
 		switch {
 		case err == nil:
 			failures = 0

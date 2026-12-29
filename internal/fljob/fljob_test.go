@@ -1,17 +1,15 @@
 package fljob
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"os"
-	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/govclient"
+	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/flauto"
 )
 
 const (
@@ -51,7 +49,7 @@ func TestParseGovMessage(t *testing.T) {
 	if !reflect.DeepEqual(j.Providers, []Provider{{UserID: alice, Name: "alice"}, {UserID: bob, Name: "bob"}}) {
 		t.Fatalf("providers = %+v", j.Providers)
 	}
-	if j.Settings != (govclient.FLRunConfig{NumRounds: 10, LocalEpochs: 2, LearningRate: 0.001, BatchSize: 32}) {
+	if j.Settings != (flauto.FLRunConfig{NumRounds: 10, LocalEpochs: 2, LearningRate: 0.001, BatchSize: 32}) {
 		t.Fatalf("settings = %+v", j.Settings)
 	}
 }
@@ -155,78 +153,5 @@ func TestParseUnreadable(t *testing.T) {
 				t.Fatalf("err = %v", err)
 			}
 		})
-	}
-}
-
-func TestStoreSurvivesARestartAndAnswersForGov(t *testing.T) {
-	ctx := context.Background()
-	dir := filepath.Join(t.TempDir(), "jobs")
-	s, err := Open(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	j, _ := Parse(govMessage(t), "", now)
-	if err := s.Add(*j); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.Add(*j); err == nil {
-		t.Fatal("added twice")
-	}
-	other := *j
-	other.JobID, other.ContractID = "job-1-z", "c-other"
-	if err := s.Add(other); err != nil {
-		t.Fatal(err)
-	}
-	// A copy handed out is not the stored job.
-	got, _ := s.Get(j.JobID)
-	got.Providers[0].Name = "mallory"
-	if again, _ := s.Get(j.JobID); again.Providers[0].Name != "alice" {
-		t.Fatal("Get hands out the stored job")
-	}
-	if _, err := s.Update(j.JobID, func(j *Job) { j.Started = true; j.Providers[0].CredentialHash = "h" }); err != nil {
-		t.Fatal(err)
-	}
-	info, err := os.Stat(filepath.Join(dir, j.JobID+".json"))
-	if err != nil || info.Mode().Perm() != 0o600 {
-		t.Fatalf("job file: %v %v", info, err)
-	}
-
-	s, err = Open(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	all := s.All()
-	if len(all) != 2 || all[0].JobID != j.JobID || all[1].Seq != 2 || !all[0].Started || all[0].Providers[0].CredentialHash != "h" {
-		t.Fatalf("reloaded = %+v", all)
-	}
-
-	parties, err := s.ContractParties(ctx, j.JobID)
-	if err != nil || parties.UserName != "carol" || !parties.IsDataProvider("bob") {
-		t.Fatalf("parties = %+v, %v", parties, err)
-	}
-	if _, err := s.ContractParties(ctx, "job-0-x"); !errors.Is(err, govclient.ErrNoContract) {
-		t.Fatalf("unknown job: %v", err)
-	}
-	c, err := s.ContractByProject(ctx, j.ContractID)
-	if err != nil || c.ProjectID != j.ContractID || c.ContractID != j.ContractID || c.SessionID != j.JobID || c.FLConfig.NumRounds != 10 {
-		t.Fatalf("contract = %+v, %v", c, err)
-	}
-	auth, err := s.GatewayAuthorization(ctx, j.JobID, now)
-	if err != nil || auth.ProjectID != j.ContractID || auth.SubmissionID != j.JobID || len(auth.Parties) != 2 ||
-		auth.Parties[0].ID != alice || auth.Parties[0].Name != "alice" || !auth.ValidUntil.Equal(j.ValidUntil) {
-		t.Fatalf("authorization = %+v, %v", auth, err)
-	}
-	if _, err := s.GatewayAuthorization(ctx, j.JobID, j.ValidUntil); !errors.Is(err, govclient.ErrContractExpired) {
-		t.Fatalf("ended contract: %v", err)
-	}
-	_, _ = s.Update(j.JobID, func(j *Job) { j.Result = ResultFailed })
-	if _, err := s.GatewayAuthorization(ctx, j.JobID, now); err == nil {
-		t.Fatal("authorized an ended job")
-	}
-	if _, err := s.ContractByProject(ctx, j.ContractID); err == nil {
-		t.Fatal("contract of an ended job")
-	}
-	if _, ok := s.Active(j.ContractID); ok {
-		t.Fatal("an ended job is not active")
 	}
 }

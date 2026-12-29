@@ -1,23 +1,22 @@
-package teardown
+package teardown_test
 
 import (
 	"context"
 	"errors"
-	"fmt"
-	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/govclient"
+	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/fljob"
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/infraclient"
+	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/memdb"
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/provisioning"
+	. "github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/teardown"
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/vmsession"
 )
 
-const sub = "gov-5f5caae9-57aa"
+const testJob = "job-1-5f5caae957aa"
 
 // fakeInfra is an in-memory infra manager: it lists deployments and drops
 // one when its destroy job succeeds, like the real one.
@@ -43,7 +42,7 @@ func (f *fakeInfra) Health(context.Context) (*infraclient.Health, error) {
 func (f *fakeInfra) ListDeployments(_ context.Context, workload, name string) ([]infraclient.Deployment, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if workload != "fl" || name != provisioning.VMName(sub, "", "") {
+	if workload != "fl" || name != provisioning.VMName(testJob) {
 		return nil, nil
 	}
 	return append([]infraclient.Deployment(nil), f.deps...), f.listed
@@ -97,43 +96,21 @@ func tokenNeeded(detail string) error {
 	return &infraclient.Error{Code: "AZURE_TOKEN_NEEDED", Message: "AZURE_TOKEN_NEEDED: " + detail}
 }
 
-type fakeGov struct {
-	mu      sync.Mutex
-	parties *govclient.Parties
-	notes   []govclient.TeardownNotice
-}
+type fakeJobs struct{ parties *fljob.Parties }
 
-func (g *fakeGov) ContractParties(context.Context, string) (*govclient.Parties, error) {
+func (g *fakeJobs) ContractParties(context.Context, string) (*fljob.Parties, error) {
 	if g.parties == nil {
-		return nil, govclient.ErrNoContract
+		return nil, fljob.ErrNoContract
 	}
 	return g.parties, nil
-}
-
-func (g *fakeGov) TeardownNotify(_ context.Context, n govclient.TeardownNotice) error {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	g.notes = append(g.notes, n)
-	return nil
-}
-
-func (g *fakeGov) kinds() []string {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	var out []string
-	for _, n := range g.notes {
-		out = append(out, n.Kind+":"+n.ProviderUsername)
-	}
-	sort.Strings(out)
-	return out
 }
 
 type fixture struct {
 	m     *Manager
 	d     *fakeInfra
-	gov   *fakeGov
+	jobs  *fakeJobs
 	store *vmsession.Store
-	state string // record dir
+	db    *memdb.DB
 }
 
 // addRun adds a deployment; withOwner = the infra manager knows its owner
@@ -149,11 +126,11 @@ func (f *fixture) addRun(role, user string, withOwner bool) {
 
 func newFixture(t *testing.T, dryRun bool) *fixture {
 	d := &fakeInfra{dryRun: dryRun}
-	gov := &fakeGov{}
+	jobs := &fakeJobs{}
 	store := vmsession.NewStore()
-	stateDir := filepath.Join(t.TempDir(), "teardown")
-	m := New(Options{StateDir: stateDir, Infra: d, Gov: gov, Panels: store})
-	return &fixture{m: m, d: d, gov: gov, store: store, state: stateDir}
+	db := memdb.New()
+	m := New(Options{Database: db, Infra: d, Jobs: jobs, Panels: store})
+	return &fixture{m: m, d: d, jobs: jobs, store: store, db: db}
 }
 
 func partBy(rec *Record, user string) *Part {
@@ -168,13 +145,13 @@ func partBy(rec *Record, user string) *Part {
 	return nil
 }
 
-func TestRunDeletesEveryPartAndNotifies(t *testing.T) {
+func TestRunDeletesEveryPart(t *testing.T) {
 	f := newFixture(t, false)
 	f.addRun("user", "owner", true)
 	f.addRun("data-provider", "prov-a", true)
 	f.addRun("data-provider", "prov-b", true)
 
-	rec, err := f.m.Run(context.Background(), sub)
+	rec, err := f.m.Run(context.Background(), testJob)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -189,20 +166,11 @@ func TestRunDeletesEveryPartAndNotifies(t *testing.T) {
 	if len(f.d.deps) != 0 {
 		t.Errorf("deployments left: %+v", f.d.deps)
 	}
-	want := []string{"done:prov-a", "done:prov-b", "session_done:"}
-	if got := f.gov.kinds(); fmt.Sprint(got) != fmt.Sprint(want) {
-		t.Errorf("notices = %v, want %v", got, want)
-	}
 	// Persisted: a fresh manager (a restart) reads the same record.
-	m2 := New(Options{StateDir: f.state, Infra: f.d})
-	got, err := m2.Get(sub)
-	if err != nil || got.Status != RecordDone || !got.SessionNotified {
+	m2 := New(Options{Database: f.db, Infra: f.d})
+	got, err := m2.Get(testJob)
+	if err != nil || got.Status != RecordDone {
 		t.Fatalf("reloaded = %+v, %v", got, err)
-	}
-	// Running again does not notify session_done twice.
-	f.m.Run(context.Background(), sub)
-	if n := len(f.gov.kinds()); n != 3 {
-		t.Errorf("notices after rerun = %v", f.gov.kinds())
 	}
 }
 
@@ -212,7 +180,7 @@ func TestNeedsTokenThenRetry(t *testing.T) {
 	f.addRun("data-provider", "prov-b", true)
 	f.d.setErr("prov-b", tokenNeeded("your stored Azure token expired at 10:00 UTC"))
 
-	rec, _ := f.m.Run(context.Background(), sub)
+	rec, _ := f.m.Run(context.Background(), testJob)
 	if rec.Status != RecordIncomplete {
 		t.Fatalf("status = %s", rec.Status)
 	}
@@ -222,25 +190,22 @@ func TestNeedsTokenThenRetry(t *testing.T) {
 	if p := partBy(rec, ""); p.Status != StatusDeleted {
 		t.Fatalf("server part = %+v", p)
 	}
-	if got := fmt.Sprint(f.gov.kinds()); got != "[token_needed:prov-b]" {
-		t.Fatalf("notices = %s", got)
-	}
 	if !strings.Contains(rec.Message, "waiting on prov-b") {
 		t.Errorf("message = %q", rec.Message)
 	}
 
 	// No pending part for another provider.
-	if _, err := f.m.Retry(sub, "prov-z"); !errors.Is(err, ErrNoPending) {
+	if _, err := f.m.Retry(testJob, "prov-z"); !errors.Is(err, ErrNoPending) {
 		t.Fatalf("retry prov-z: %v", err)
 	}
-	// gov_layer got a fresh token: the retry deletes the part.
+	// The provider pasted a fresh token: the retry deletes the part.
 	f.d.setErr("prov-b", nil)
-	if _, err := f.m.Retry(sub, "PROV-B"); err != nil {
+	if _, err := f.m.Retry(testJob, "PROV-B"); err != nil {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		rec, _ = f.m.Get(sub)
+		rec, _ = f.m.Get(testJob)
 		if rec.Status == RecordDone {
 			break
 		}
@@ -249,34 +214,31 @@ func TestNeedsTokenThenRetry(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if got := fmt.Sprint(f.gov.kinds()); got != "[done:prov-b session_done: token_needed:prov-b]" {
-		t.Fatalf("notices = %s", got)
-	}
 	// Nothing left to retry.
-	if _, err := f.m.Retry(sub, "prov-b"); !errors.Is(err, ErrNoPending) {
+	if _, err := f.m.Retry(testJob, "prov-b"); !errors.Is(err, ErrNoPending) {
 		t.Fatalf("second retry: %v", err)
 	}
 }
 
-func TestServerFailureNotifiesSessionFailed(t *testing.T) {
+func TestServerFailureSaysSoInPlainWords(t *testing.T) {
 	f := newFixture(t, false)
 	f.addRun("user", "owner", true)
 	f.addRun("data-provider", "prov-a", true)
 	f.d.setErr("owner", &infraclient.Error{Code: "TERRAFORM_FAILED", Message: "terraform destroy failed: exit status 1: Error: deleting Virtual Machine: boom\nmore"})
-	rec, _ := f.m.Run(context.Background(), sub)
+	rec, _ := f.m.Run(context.Background(), testJob)
 	p := partBy(rec, "")
-	if p.Status != StatusFailed || p.Message != "Error: deleting Virtual Machine: boom" {
+	if p.Status != StatusFailed || p.Message != "It could not be deleted yet. The platform keeps trying by itself." {
 		t.Fatalf("server part = %+v", p)
 	}
-	if got := fmt.Sprint(f.gov.kinds()); got != "[done:prov-a session_failed:]" {
-		t.Fatalf("notices = %s", got)
+	if rec.Status != RecordIncomplete || partBy(rec, "prov-a").Status != StatusDeleted {
+		t.Fatalf("record = %+v", rec)
 	}
 }
 
 func TestDryRunModeSkips(t *testing.T) {
 	f := newFixture(t, true)
 	f.addRun("user", "owner", true)
-	rec, err := f.m.Run(context.Background(), sub)
+	rec, err := f.m.Run(context.Background(), testJob)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -290,11 +252,11 @@ func TestDryRunModeSkips(t *testing.T) {
 
 func TestDiscoveryWithoutRunInfoUsesContract(t *testing.T) {
 	f := newFixture(t, false)
-	f.gov.parties = &govclient.Parties{UserName: "owner", DataProviders: []string{"Prov A", "prov-b"}}
+	f.jobs.parties = &fljob.Parties{UserName: "owner", DataProviders: []string{"Prov A", "prov-b"}}
 	f.addRun("user", "owner", false)
 	f.addRun("data-provider", "Prov A", false) // state key data-provider-prov-a
 	f.addRun("data-provider", "stranger", false)
-	rec, _ := f.m.Run(context.Background(), sub)
+	rec, _ := f.m.Run(context.Background(), testJob)
 	if p := partBy(rec, "Prov A"); p == nil || p.Status != StatusDeleted || p.StateKey != "data-provider-prov-a" {
 		t.Fatalf("prov a part = %+v", rec.Parts)
 	}
@@ -316,12 +278,9 @@ func TestDryRunJobErrorSkipsPart(t *testing.T) {
 	f := newFixture(t, false)
 	f.addRun("user", "owner", true)
 	f.d.setErr("owner", &infraclient.Error{Code: "DRY_RUN", Message: "DRY_RUN: never torn down"})
-	rec, _ := f.m.Run(context.Background(), sub)
+	rec, _ := f.m.Run(context.Background(), testJob)
 	if p := partBy(rec, ""); p.Status != StatusSkipped {
 		t.Fatalf("server part = %+v", p)
-	}
-	if got := f.gov.kinds(); len(got) != 0 {
-		t.Fatalf("notices = %v", got)
 	}
 }
 
@@ -329,10 +288,10 @@ func TestListFailureIsAnErrorNotAnEmptyTeardown(t *testing.T) {
 	f := newFixture(t, false)
 	f.addRun("user", "owner", true)
 	f.d.listed = errors.New("infra manager down")
-	if _, err := f.m.Run(context.Background(), sub); err == nil {
+	if _, err := f.m.Run(context.Background(), testJob); err == nil {
 		t.Fatal("want the list error")
 	}
-	if _, err := f.m.Get(sub); !errors.Is(err, ErrNotFound) {
+	if _, err := f.m.Get(testJob); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("a failed listing must not write a record: %v", err)
 	}
 }
@@ -342,12 +301,12 @@ func TestVanishedDeploymentCountsAsDeleted(t *testing.T) {
 	f.addRun("user", "owner", true)
 	f.addRun("data-provider", "prov-a", true)
 	f.d.setErr("prov-a", tokenNeeded("expired"))
-	f.m.Run(context.Background(), sub)
+	f.m.Run(context.Background(), testJob)
 	// prov-a's VM is deleted by hand; the retry finds nothing left.
 	f.d.mu.Lock()
 	f.d.deps = nil
 	f.d.mu.Unlock()
-	rec, _ := f.m.Run(context.Background(), sub)
+	rec, _ := f.m.Run(context.Background(), testJob)
 	if rec.Status != RecordDone || partBy(rec, "prov-a").Message != "terraform state already removed" {
 		t.Fatalf("record = %+v", rec)
 	}
@@ -368,12 +327,12 @@ func TestPanelEvents(t *testing.T) {
 	f.addRun("data-provider", "prov-a", true)
 	f.addRun("data-provider", "prov-b", true)
 	f.d.setErr("prov-b", tokenNeeded("expired"))
-	srv := f.store.CreateRun(vmsession.RunInfo{Username: "operator", Role: "user", SubmissionID: sub})
-	provA := f.store.CreateRun(vmsession.RunInfo{Username: "prov-a", Role: "data-provider", SubmissionID: sub})
-	provB := f.store.CreateRun(vmsession.RunInfo{Username: "prov-b", Role: "data-provider", SubmissionID: sub})
-	other := f.store.CreateRun(vmsession.RunInfo{Username: "prov-a", Role: "data-provider", SubmissionID: "other"})
+	srv := f.store.CreateRun(vmsession.RunInfo{Username: "owner", Role: "user", JobID: testJob})
+	provA := f.store.CreateRun(vmsession.RunInfo{Username: "prov-a", Role: "data-provider", JobID: testJob})
+	provB := f.store.CreateRun(vmsession.RunInfo{Username: "prov-b", Role: "data-provider", JobID: testJob})
+	other := f.store.CreateRun(vmsession.RunInfo{Username: "prov-a", Role: "data-provider", JobID: "other"})
 
-	f.m.Run(context.Background(), sub)
+	f.m.Run(context.Background(), testJob)
 
 	got := strings.Join(steps(f.store, srv), "\n")
 	for _, want := range []string{
@@ -402,7 +361,7 @@ func TestPanelEvents(t *testing.T) {
 		t.Errorf("prov-b panel:\n%s", b)
 	}
 	if o := steps(f.store, other); len(o) != 0 {
-		t.Errorf("another submission's panel got %v", o)
+		t.Errorf("another job's panel got %v", o)
 	}
 	if snap, _ := f.store.Get(srv); snap.Status != "error" {
 		t.Errorf("server run status = %s", snap.Status)
@@ -410,7 +369,7 @@ func TestPanelEvents(t *testing.T) {
 
 	// Once everything is deleted the summary is done.
 	f.d.setErr("prov-b", nil)
-	f.m.Run(context.Background(), sub)
+	f.m.Run(context.Background(), testJob)
 	s := steps(f.store, srv)
 	if s[len(s)-1] != "Cleanup|done|All 3 VMs deleted" {
 		t.Errorf("last server event = %q", s[len(s)-1])
@@ -420,7 +379,7 @@ func TestPanelEvents(t *testing.T) {
 func TestNoPanelsWithoutRuns(t *testing.T) {
 	f := newFixture(t, false)
 	f.addRun("user", "owner", true)
-	rec, err := f.m.Run(context.Background(), sub) // the store has no runs for it
+	rec, err := f.m.Run(context.Background(), testJob) // the store has no runs for it
 	if err != nil || rec.Status != RecordDone {
 		t.Fatalf("%+v %v", rec, err)
 	}
@@ -429,14 +388,14 @@ func TestNoPanelsWithoutRuns(t *testing.T) {
 func TestPlanDeletesNothing(t *testing.T) {
 	f := newFixture(t, false)
 	f.addRun("user", "owner", true)
-	parts, err := f.m.Plan(context.Background(), sub)
+	parts, err := f.m.Plan(context.Background(), testJob)
 	if err != nil || len(parts) != 1 || !f.d.got[0].planOnly || len(parts[0].Summary) != 1 {
 		t.Fatalf("%+v %v %+v", parts, err, f.d.got)
 	}
 	if len(f.d.deps) != 1 {
 		t.Fatal("plan removed the VM")
 	}
-	if _, err := f.m.Get(sub); !errors.Is(err, ErrNotFound) {
+	if _, err := f.m.Get(testJob); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("plan wrote a record: %v", err)
 	}
 }

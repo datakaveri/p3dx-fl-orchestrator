@@ -1,17 +1,15 @@
-// Package vmcred holds Flotilla VM credentials between the moment gov_layer
-// hands one over (POST /p3dx/internal/vm-credentials) and the moment the
-// provisioning run writes it onto the provider's new client VM.
+// Package vmcred holds Flotilla VM credentials between the moment one is made
+// for a job (internal/flrun) and the moment the provisioning run writes it
+// onto the provider's new client VM.
 //
-// A credential is a Keycloak offline token for the flotilla-vm client — it
-// lets the VM's sidecar rejoin the FL session as that provider — so it is
-// handled as a secret throughout:
+// A credential is a secret that lets the VM's sidecar trade it for a gateway
+// token and so rejoin the FL session as that provider; it is handled as one
+// throughout:
 //   - memory only: never written to disk, logs, SSE events or terraform;
 //   - Claim binds it once to the provisioning run of the same provider and
-//     submission (anything else is refused);
+//     job (anything else is refused);
 //   - Take hands the bytes out exactly once and wipes the stored copy;
-//   - a credential not taken within the TTL is wiped and dropped (its
-//     Keycloak session still ends at contract expiry; gov_layer's sweeper
-//     removes it).
+//   - a credential not taken within the TTL is wiped and dropped.
 package vmcred
 
 import (
@@ -23,27 +21,27 @@ import (
 
 var (
 	ErrUnknown  = errors.New("unknown or expired VM credential")
-	ErrMismatch = errors.New("VM credential belongs to a different provider or submission")
+	ErrMismatch = errors.New("VM credential belongs to a different provider or job")
 	ErrClaimed  = errors.New("VM credential already claimed")
 	ErrNotTaken = errors.New("VM credential not claimed or already taken")
 )
 
 // Credential is one handed-over VM credential. Token is secret.
 type Credential struct {
-	ID           string
-	SubmissionID string
-	ContractID   string
-	Username     string
-	UserID       string
-	ExpiresAt    string // contract valid_until, as gov_layer reported it
-	token        []byte
-	received     time.Time
-	claimed      bool
+	ID         string
+	JobID      string
+	ContractID string
+	Username   string
+	UserID     string
+	ExpiresAt  string // contract valid_until
+	token      []byte
+	received   time.Time
+	claimed    bool
 }
 
 // String never includes the token.
 func (c *Credential) String() string {
-	return "vmcred{" + c.ID + " " + c.Username + " " + c.SubmissionID + "}"
+	return "vmcred{" + c.ID + " " + c.Username + " " + c.JobID + "}"
 }
 
 // Store is the in-memory credential store.
@@ -67,12 +65,12 @@ func wipe(b []byte) {
 	}
 }
 
-// Put stores a credential handed over by gov_layer. The token slice is copied
+// Put stores a credential. The token slice is copied
 // and the caller's copy wiped.
 func (s *Store) Put(c Credential, token []byte) error {
-	if c.ID == "" || c.Username == "" || c.SubmissionID == "" || len(token) == 0 {
+	if c.ID == "" || c.Username == "" || c.JobID == "" || len(token) == 0 {
 		wipe(token)
-		return errors.New("credential_id, username, submission_id and offline_token are required")
+		return errors.New("credential_id, username, job_id and offline_token are required")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -87,19 +85,19 @@ func (s *Store) Put(c Credential, token []byte) error {
 	return nil
 }
 
-// Claim binds credential id to a provisioning run for username/submission.
+// Claim binds credential id to a provisioning run for username/job.
 // It succeeds once; a mismatch drops the credential.
-func (s *Store) Claim(id, username, submissionID string) (*Credential, error) {
+func (s *Store) Claim(id, username, jobID string) (*Credential, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	c, ok := s.creds[id]
 	if !ok {
 		return nil, ErrUnknown
 	}
-	if c.Username != username || c.SubmissionID != submissionID {
+	if c.Username != username || c.JobID != jobID {
 		wipe(c.token)
 		delete(s.creds, id)
-		log.Printf("[vmcred] %s claimed by %s for %s — refused and dropped", c, username, submissionID)
+		log.Printf("[vmcred] %s claimed by %s for %s — refused and dropped", c, username, jobID)
 		return nil, ErrMismatch
 	}
 	if c.claimed {

@@ -1,9 +1,7 @@
 // Package flauto automatically starts the actual FL training session once
-// the output-owner's server VM is up AND every provider selected for that
-// submission has connected their client — this is "the post flow" that runs
-// after the fl-orchestrator operator clicks "Sign in with Azure & Start
-// Session": nothing else in this platform ever calls flo_server.py's
-// POST /execute_command otherwise.
+// the output-owner's server VM is up AND every provider of the job has
+// connected their client: nothing else in this platform ever calls
+// flo_server.py's POST /execute_command otherwise.
 //
 // Ported from p3dx-aaa/src/services/flSessionAuto.service.js. Readiness is
 // judged by *count* (connected clients >= selected providers), not identity —
@@ -13,7 +11,7 @@
 //
 // Progress is surfaced by piggybacking on the existing VM-provisioning SSE
 // plumbing (vmsession.Store.AppendEvent) rather than a new stream: every
-// provisioning token associated with this submission (the owner's VM run,
+// provisioning token associated with this job (the owner's VM run,
 // plus each provider's VM run) gets the same "Waiting for clients"/"Starting
 // FL session" events appended.
 package flauto
@@ -34,7 +32,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/govclient"
+	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/persist"
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/postapply"
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/vmsession"
 )
@@ -43,17 +41,21 @@ import (
 // session gateway's REST API accepts only that token, over TLS.
 type TokenFunc func() (string, error)
 
-// FLConfigSource reads the signed contract a session is pinned to
-// (govclient.Client; stubbed in tests).
+// FLConfigSource reads a job's contract (*fljob.Store; stubbed in tests).
 type FLConfigSource interface {
-	ContractByProject(ctx context.Context, projectID string) (*govclient.Contract, error)
+	JobContract(ctx context.Context, jobID string) (*Contract, error)
+}
+
+// Contract is the part of a job's contract the session acts on.
+type Contract struct {
+	ContractID string
+	FLConfig   *FLRunConfig // nil when the contract has none
 }
 
 // ContractPin names the one contract a session runs under: the contract
 // the orchestrator's gateway CA issued the session gateway's certificate for
 // (postapply.SecureGateway).
 type ContractPin struct {
-	ProjectID  string
 	ContractID string
 }
 
@@ -65,7 +67,7 @@ const (
 
 var nonAlnum = regexp.MustCompile(`[^a-zA-Z0-9_-]`)
 
-type submissionState struct {
+type sessionState struct {
 	mu                    sync.Mutex
 	expectedProviderCount int
 	ownerIP               string
@@ -79,8 +81,8 @@ type submissionState struct {
 	polling               bool
 	pollStartedAt         time.Time
 	// finished: this session is over (training ended or failed, or the wait
-	// for clients gave up). "Start Again" reuses the submission id, so the
-	// next run for it starts from a fresh state (see getOrCreate).
+	// for clients gave up). The next run for the same job id starts from a
+	// fresh state (see getOrCreate).
 	finished bool
 	// ctx is cancelled by Abort: every wait and request of the session ends
 	// and nothing more is reported.
@@ -89,22 +91,21 @@ type submissionState struct {
 	wg     sync.WaitGroup // polling and execute_command
 }
 
-// Manager tracks FL auto-start state per submission.
+// Manager tracks FL auto-start state per job.
 type Manager struct {
 	store    *vmsession.Store
 	token    TokenFunc
 	restPort int
 	flConfig FLConfigSource // required: startSession refuses to run without one
 
-	mu          sync.Mutex
-	submissions map[string]*submissionState
+	mu       sync.Mutex
+	sessions map[string]*sessionState
 
-	// output collection (output.go)
+	// fetching the output (output.go)
 	out               OutputConfig
-	collectMu         sync.Mutex
-	collecting        map[string]bool
+	access            map[string]ownerAccess // guarded by mu
+	saver             persist.Saver
 	newSSH            func(postapply.SSHTarget) sshRunner // tests: stub SSH
-	uploadClient      *http.Client                        // tests: nil = default client
 	queryPastAttempts int
 	queryPastWait     time.Duration
 
@@ -113,24 +114,19 @@ type Manager struct {
 	joinWait          time.Duration // 0 = maxWait
 	lostWait          time.Duration // how long a training may stay out of reach
 
-	// watcher, if set (queue mode), is told how each session goes and takes
-	// care of its end; flauto then neither collects the output nor calls
-	// onSessionEnd.
+	// watcher is told how each session goes and takes care of its end. It
+	// must be set before sessions start.
 	watcher Watcher
-
-	// onSessionEnd, if set, runs (in its own goroutine) once a session is
-	// over: after output collection when it finished, right away when it
-	// failed. Wired to the VM teardown (AUTO_TEARDOWN).
-	onSessionEnd func(submissionID string)
 }
 
 func NewManager(store *vmsession.Store, token TokenFunc, restPort int) *Manager {
 	return &Manager{
-		store:       store,
-		token:       token,
-		restPort:    restPort,
-		submissions: make(map[string]*submissionState),
-		lostWait:    10 * time.Minute,
+		store:    store,
+		token:    token,
+		restPort: restPort,
+		sessions: make(map[string]*sessionState),
+		access:   make(map[string]ownerAccess),
+		lostWait: 10 * time.Minute,
 	}
 }
 
@@ -141,9 +137,9 @@ func (m *Manager) SetFLConfigSource(src FLConfigSource) { m.flConfig = src }
 // Watcher follows sessions for a caller that handles their end itself. The
 // calls must not block.
 type Watcher interface {
-	Clients(submissionID string, connected, expected int)
-	Round(submissionID string, round, maxRounds int) // round 0: training started
-	Ended(submissionID string, err error)            // nil: training finished
+	Clients(jobID string, connected, expected int)
+	Round(jobID string, round, maxRounds int) // round 0: training started
+	Ended(jobID string, err error)            // nil: training finished
 }
 
 var (
@@ -155,7 +151,7 @@ var (
 	ErrAborted = errors.New("the session was stopped")
 )
 
-// SetWatcher sets the Watcher; set before sessions start.
+// SetWatcher sets the Watcher; required, set before sessions start.
 func (m *Manager) SetWatcher(w Watcher) { m.watcher = w }
 
 // SetWaits overrides how long to wait for all clients, and how often to poll
@@ -165,15 +161,15 @@ func (m *Manager) SetWaits(join, clients, rounds time.Duration) {
 	m.joinWait, m.pollInterval, m.roundPollInterval = join, clients, rounds
 }
 
-// Abort ends the submission's session: waits for its server VM return,
+// Abort ends the job's session: waits for its server VM return,
 // polling and execute_command are cancelled, and no more events are written.
 // It returns once the session's goroutines are gone.
-func (m *Manager) Abort(submissionID string) {
+func (m *Manager) Abort(jobID string) {
 	m.mu.Lock()
-	s, ok := m.submissions[submissionID]
+	s, ok := m.sessions[jobID]
 	if !ok {
-		s = newSubmissionState()
-		m.submissions[submissionID] = s
+		s = newSessionState()
+		m.sessions[jobID] = s
 	}
 	m.mu.Unlock()
 	s.mu.Lock()
@@ -183,20 +179,20 @@ func (m *Manager) Abort(submissionID string) {
 	s.wg.Wait()
 }
 
-// Context is cancelled when the submission's session is aborted.
-func (m *Manager) Context(submissionID string) context.Context {
-	return m.getOrCreate(submissionID).ctx
+// Context is cancelled when the job's session is aborted.
+func (m *Manager) Context(jobID string) context.Context {
+	return m.getOrCreate(jobID).ctx
 }
 
-// Aborted reports whether the submission's session was aborted.
-func (m *Manager) Aborted(submissionID string) bool {
-	s := m.lookup(submissionID)
+// Aborted reports whether the job's session was aborted.
+func (m *Manager) Aborted(jobID string) bool {
+	s := m.lookup(jobID)
 	return s != nil && s.ctx.Err() != nil
 }
 
-// OwnerIP is the submission's server VM address, "" until it is registered.
-func (m *Manager) OwnerIP(submissionID string) string {
-	s := m.lookup(submissionID)
+// OwnerIP is the job's server VM address, "" until it is registered.
+func (m *Manager) OwnerIP(jobID string) string {
+	s := m.lookup(jobID)
 	if s == nil {
 		return ""
 	}
@@ -207,7 +203,7 @@ func (m *Manager) OwnerIP(submissionID string) string {
 
 // client returns an HTTPS client that trusts only this session gateway's CA.
 // The gateway certificate names the server VM's IP, so the URL uses the IP.
-func (m *Manager) client(s *submissionState, timeout time.Duration) *http.Client {
+func (m *Manager) client(s *sessionState, timeout time.Duration) *http.Client {
 	s.mu.Lock()
 	pool := s.gatewayCA
 	s.mu.Unlock()
@@ -241,30 +237,30 @@ func (m *Manager) gatewayRequest(method, url string, body []byte) (*http.Request
 // session gateway's certificate chains to and the contract it was issued
 // for; flauto will not talk to the gateway before it is set, and starts the
 // session only under that pinned contract.
-func (m *Manager) SetGatewayCA(submissionID, caPEM string, pin ContractPin) error {
+func (m *Manager) SetGatewayCA(jobID, caPEM string, pin ContractPin) error {
 	pool := x509.NewCertPool()
 	if !pool.AppendCertsFromPEM([]byte(caPEM)) {
 		return fmt.Errorf("invalid gateway CA PEM")
 	}
-	s := m.getOrCreate(submissionID)
+	s := m.getOrCreate(jobID)
 	s.mu.Lock()
 	s.gatewayCA, s.gatewayCAPEM, s.contract = pool, caPEM, pin
 	s.mu.Unlock()
 	return nil
 }
 
-// WaitOwnerIP blocks until this submission's server VM is up (its gateway
+// WaitOwnerIP blocks until this job's server VM is up (its gateway
 // secured) and returns its IP — so each client VM is pointed at its OWN
 // session's gateway, not "the latest output-owner VM" overall.
-func (m *Manager) WaitOwnerIP(submissionID string, timeout time.Duration) (string, string, error) {
-	s := m.getOrCreate(submissionID)
+func (m *Manager) WaitOwnerIP(jobID string, timeout time.Duration) (string, string, error) {
+	s := m.getOrCreate(jobID)
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
 	case <-s.ownerReady:
 	case <-s.ctx.Done():
 	case <-timer.C:
-		return "", "", fmt.Errorf("server VM for submission %s not ready after %s", submissionID, timeout)
+		return "", "", fmt.Errorf("server VM for job %s not ready after %s", jobID, timeout)
 	}
 	if s.ctx.Err() != nil {
 		return "", "", ErrAborted
@@ -274,9 +270,9 @@ func (m *Manager) WaitOwnerIP(submissionID string, timeout time.Duration) (strin
 	return s.ownerIP, s.gatewayCAPEM, nil
 }
 
-func newSubmissionState() *submissionState {
+func newSessionState() *sessionState {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &submissionState{
+	return &sessionState{
 		ctx:                ctx,
 		cancel:             cancel,
 		tokens:             make(map[string]struct{}),
@@ -285,18 +281,17 @@ func newSubmissionState() *submissionState {
 	}
 }
 
-// getOrCreate returns the submission's live state. A finished session's state
-// is replaced by a fresh one on the next run for that submission (a restart
-// reuses the submission id): otherwise its "training already started" flag
-// would stop the new session from auto-starting, client VMs would be pointed
-// at the old server VM's gateway, and the old, finished panels would get the
-// new run's events. Only the expected-provider count carries over (the
-// restart re-registers it anyway). Output collection reads the old state via
+// getOrCreate returns the job's live state. A finished session's state
+// is replaced by a fresh one on the next run for that job: otherwise its
+// "training already started" flag would stop the new session from
+// auto-starting, client VMs would be pointed at the old server VM's gateway,
+// and the old, finished panels would get the new run's events. Only the
+// expected-provider count carries over. Output fetching reads the old state via
 // lookup, and falls back to the saved owner info once it is replaced.
-func (m *Manager) getOrCreate(submissionID string) *submissionState {
+func (m *Manager) getOrCreate(jobID string) *sessionState {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	s, ok := m.submissions[submissionID]
+	s, ok := m.sessions[jobID]
 	expected := 0
 	if ok {
 		s.mu.Lock()
@@ -308,31 +303,31 @@ func (m *Manager) getOrCreate(submissionID string) *submissionState {
 		if !finished || s.ctx.Err() != nil {
 			return s
 		}
-		log.Printf("[flauto] submission %s: previous session is over, starting fresh for the new run", submissionID)
+		log.Printf("[flauto] job %s: previous session is over, starting fresh for the new run", jobID)
 	}
-	s = newSubmissionState()
+	s = newSessionState()
 	s.expectedProviderCount = expected
-	m.submissions[submissionID] = s
+	m.sessions[jobID] = s
 	return s
 }
 
-// finish marks the session over; see submissionState.finished.
-func (m *Manager) finish(s *submissionState) {
+// finish marks the session over; see sessionState.finished.
+func (m *Manager) finish(s *sessionState) {
 	s.mu.Lock()
 	s.finished = true
 	s.mu.Unlock()
 }
 
 // PrepareOwnerRun is called when a new server-VM run starts for a
-// submission, so a finished earlier session's state is dropped right away
+// job, so a finished earlier session's state is dropped right away
 // (before this run's VM is up) rather than on its first registration.
-func (m *Manager) PrepareOwnerRun(submissionID string) {
-	if submissionID != "" {
-		m.getOrCreate(submissionID)
+func (m *Manager) PrepareOwnerRun(jobID string) {
+	if jobID != "" {
+		m.getOrCreate(jobID)
 	}
 }
 
-func (m *Manager) emit(s *submissionState, step, status, message string) {
+func (m *Manager) emit(s *sessionState, step, status, message string) {
 	if s.ctx.Err() != nil {
 		return
 	}
@@ -347,27 +342,26 @@ func (m *Manager) emit(s *submissionState, step, status, message string) {
 	}
 }
 
-// RegisterExpectedProviders is called once POST /internal/register-expected-providers
-// (from p3dx-aaa's /gov/start-fl-session, which already knows the full
-// participating_providers list) arrives for this submission.
-func (m *Manager) RegisterExpectedProviders(submissionID string, count int) {
-	if submissionID == "" || count == 0 {
+// RegisterExpectedProviders sets how many clients the job's session
+// waits for.
+func (m *Manager) RegisterExpectedProviders(jobID string, count int) {
+	if jobID == "" || count == 0 {
 		return
 	}
-	s := m.getOrCreate(submissionID)
+	s := m.getOrCreate(jobID)
 	s.mu.Lock()
 	s.expectedProviderCount = count
 	s.mu.Unlock()
-	m.maybeStartPolling(submissionID, s)
+	m.maybeStartPolling(jobID, s)
 }
 
-// RegisterProviderToken is called once a provider's own VM auto-create run
+// RegisterProviderToken is called once a provider's own VM run
 // has a token, so they get the fan-out events on their panel too.
-func (m *Manager) RegisterProviderToken(submissionID, token string) {
-	if submissionID == "" || token == "" {
+func (m *Manager) RegisterProviderToken(jobID, token string) {
+	if jobID == "" || token == "" {
 		return
 	}
-	s := m.getOrCreate(submissionID)
+	s := m.getOrCreate(jobID)
 	s.mu.Lock()
 	s.tokens[token] = struct{}{}
 	s.mu.Unlock()
@@ -375,11 +369,11 @@ func (m *Manager) RegisterProviderToken(submissionID, token string) {
 
 // RegisterOwnerVM is called once the owner's ("user" role) VM run succeeds
 // and its public IP is known — that VM is the one running flo_server.py.
-func (m *Manager) RegisterOwnerVM(submissionID, ip, token string) {
-	if submissionID == "" || ip == "" {
+func (m *Manager) RegisterOwnerVM(jobID, ip, token string) {
+	if jobID == "" || ip == "" {
 		return
 	}
-	s := m.getOrCreate(submissionID)
+	s := m.getOrCreate(jobID)
 	s.mu.Lock()
 	first := s.ownerIP == ""
 	s.ownerIP = ip
@@ -390,10 +384,10 @@ func (m *Manager) RegisterOwnerVM(submissionID, ip, token string) {
 	if first {
 		close(s.ownerReady)
 	}
-	m.maybeStartPolling(submissionID, s)
+	m.maybeStartPolling(jobID, s)
 }
 
-func (m *Manager) maybeStartPolling(submissionID string, s *submissionState) {
+func (m *Manager) maybeStartPolling(jobID string, s *sessionState) {
 	s.mu.Lock()
 	if s.polling || s.started || s.ownerIP == "" || s.expectedProviderCount == 0 || s.ctx.Err() != nil {
 		s.mu.Unlock()
@@ -409,11 +403,11 @@ func (m *Manager) maybeStartPolling(submissionID string, s *submissionState) {
 
 	go func() {
 		defer s.wg.Done()
-		m.pollLoop(submissionID, s)
+		m.pollLoop(jobID, s)
 	}()
 }
 
-func (m *Manager) pollLoop(submissionID string, s *submissionState) {
+func (m *Manager) pollLoop(jobID string, s *sessionState) {
 	interval := m.pollInterval
 	if interval <= 0 {
 		interval = pollInterval
@@ -421,7 +415,7 @@ func (m *Manager) pollLoop(submissionID string, s *submissionState) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
-	for !m.pollOnce(submissionID, s) {
+	for !m.pollOnce(jobID, s) {
 		select {
 		case <-s.ctx.Done():
 			return
@@ -431,7 +425,7 @@ func (m *Manager) pollLoop(submissionID string, s *submissionState) {
 }
 
 // pollOnce returns true once polling should stop (started or gave up).
-func (m *Manager) pollOnce(submissionID string, s *submissionState) bool {
+func (m *Manager) pollOnce(jobID string, s *sessionState) bool {
 	s.mu.Lock()
 	if s.started || s.ctx.Err() != nil {
 		s.mu.Unlock()
@@ -442,17 +436,9 @@ func (m *Manager) pollOnce(submissionID string, s *submissionState) bool {
 		wait = maxWait
 	}
 	if time.Since(s.pollStartedAt) > wait {
-		expected := s.expectedProviderCount
 		s.mu.Unlock()
-		if m.watcher != nil {
-			m.finish(s)
-			m.watcher.Ended(submissionID, ErrNotJoined)
-			return true
-		}
-		m.emit(s, "Waiting for clients", "error",
-			fmt.Sprintf("Gave up after 2h — not all %d provider(s) connected. The session has ended.", expected))
 		m.finish(s)
-		m.sessionEnded(submissionID) // or its VMs would run for ever
+		m.watcher.Ended(jobID, ErrNotJoined)
 		return true
 	}
 	ownerIP := s.ownerIP
@@ -471,8 +457,8 @@ func (m *Manager) pollOnce(submissionID string, s *submissionState) bool {
 		s.lastConnectedCount = count
 		s.mu.Unlock()
 		m.emit(s, "Waiting for clients", "running", fmt.Sprintf("%d/%d providers connected", count, expected))
-		if m.watcher != nil && s.ctx.Err() == nil {
-			m.watcher.Clients(submissionID, count, expected)
+		if s.ctx.Err() == nil {
+			m.watcher.Clients(jobID, count, expected)
 		}
 	}
 
@@ -480,13 +466,13 @@ func (m *Manager) pollOnce(submissionID string, s *submissionState) bool {
 		s.mu.Lock()
 		s.started = true
 		s.mu.Unlock()
-		m.startSession(submissionID, s)
+		m.startSession(jobID, s)
 		return true
 	}
 	return false
 }
 
-func (m *Manager) clientCount(s *submissionState, ownerIP string) (int, error) {
+func (m *Manager) clientCount(s *sessionState, ownerIP string) (int, error) {
 	req, err := m.gatewayRequest(http.MethodGet, fmt.Sprintf("https://%s:%d/client_status", ownerIP, m.restPort), nil)
 	if err != nil {
 		return 0, err
@@ -509,7 +495,7 @@ func (m *Manager) clientCount(s *submissionState, ownerIP string) (int, error) {
 	return len(body.Clients), nil
 }
 
-func (m *Manager) startSession(submissionID string, s *submissionState) {
+func (m *Manager) startSession(jobID string, s *sessionState) {
 	if s.ctx.Err() != nil {
 		return
 	}
@@ -517,22 +503,15 @@ func (m *Manager) startSession(submissionID string, s *submissionState) {
 
 	// A config flo_server cannot run would be retried forever, so a contract
 	// we cannot read or whose fl_config is out of range stops here.
-	fl, flCfg, err := m.sessionFLConfig(submissionID, s)
+	fl, flCfg, err := m.sessionFLConfig(jobID, s)
 	if err != nil {
-		if m.watcher == nil {
-			m.emit(s, "FL session", "error", "Cannot start the FL session: "+err.Error())
-		}
 		m.finish(s)
-		log.Printf("[flauto] submission %s: FL session not started: %v", submissionID, err)
-		if m.watcher != nil {
-			m.watcher.Ended(submissionID, err)
-			return
-		}
-		m.sessionEnded(submissionID)
+		log.Printf("[flauto] job %s: FL session not started: %v", jobID, err)
+		m.watcher.Ended(jobID, err)
 		return
 	}
 
-	sessionID := nonAlnum.ReplaceAllString(submissionID, "_")
+	sessionID := nonAlnum.ReplaceAllString(jobID, "_")
 	body := map[string]any{
 		"federated_learning_config": flCfg,
 		"session_id":                sessionID,
@@ -554,7 +533,7 @@ func (m *Manager) startSession(submissionID string, s *submissionState) {
 	// POST /execute_command blocks server-side until the whole training run
 	// finishes (could be a long time) - fire it and move on instead of
 	// blocking this goroutine on it; its eventual resolution/rejection
-	// becomes one more event for whoever's still watching this submission's
+	// becomes one more event for whoever's still watching this job's
 	// panels.
 	s.mu.Lock()
 	if s.ctx.Err() != nil {
@@ -563,9 +542,7 @@ func (m *Manager) startSession(submissionID string, s *submissionState) {
 	}
 	s.wg.Add(1)
 	s.mu.Unlock()
-	if m.watcher != nil {
-		m.watcher.Round(submissionID, 0, maxRounds)
-	}
+	m.watcher.Round(jobID, 0, maxRounds)
 
 	go func() {
 		defer s.wg.Done()
@@ -575,13 +552,8 @@ func (m *Manager) startSession(submissionID string, s *submissionState) {
 			if s.ctx.Err() != nil {
 				return // aborted: whoever did that reports it
 			}
-			if m.watcher != nil {
-				log.Printf("[flauto] submission %s: FL session failed: %s", submissionID, msg)
-				m.watcher.Ended(submissionID, errors.New(msg))
-				return
-			}
-			m.emit(s, "FL session", "error", msg)
-			m.sessionEnded(submissionID)
+			log.Printf("[flauto] job %s: FL session failed: %s", jobID, msg)
+			m.watcher.Ended(jobID, errors.New(msg))
 		}
 		req, err := m.gatewayRequest(http.MethodPost, fmt.Sprintf("https://%s:%d/execute_command", ownerIP, m.restPort), payload)
 		if err != nil {
@@ -590,15 +562,15 @@ func (m *Manager) startSession(submissionID string, s *submissionState) {
 		}
 		// Round progress while execute_command blocks; stopped before the
 		// session's final event so no round event can follow it.
-		stopRounds := m.startRoundPoller(submissionID, s, ownerIP, sessionID, maxRounds)
+		stopRounds := m.startRoundPoller(jobID, s, ownerIP, sessionID, maxRounds)
 		// no timeout — mirrors the Node version's timeout: 0; Abort cancels it
 		resp, err := m.client(s, 0).Do(req.WithContext(s.ctx))
-		if err != nil && m.watcher != nil {
-			if err = m.followLost(submissionID, s, ownerIP, sessionID, err); err == nil {
+		if err != nil {
+			if err = m.followLost(jobID, s, ownerIP, sessionID, err); err == nil {
 				stopRounds()
 				m.emit(s, "FL session", "done", fmt.Sprintf("Session %s finished", sessionID))
 				if s.ctx.Err() == nil {
-					m.watcher.Ended(submissionID, nil)
+					m.watcher.Ended(jobID, nil)
 				}
 				return
 			}
@@ -626,40 +598,27 @@ func (m *Manager) startSession(submissionID string, s *submissionState) {
 			msg = fmt.Sprintf("Session %s finished", sessionID)
 		}
 		m.emit(s, "FL session", "done", msg)
-		if m.watcher != nil {
-			if s.ctx.Err() == nil {
-				m.watcher.Ended(submissionID, nil)
-			}
-			return
+		if s.ctx.Err() == nil {
+			m.watcher.Ended(jobID, nil)
 		}
-		// Pull the final model + metrics into gov_layer straight away; the
-		// output owner can re-trigger it (POST /p3dx/fl-output/{id}/collect).
-		// The VMs are torn down only after that, success or not: the output
-		// lives on the server VM.
-		go func() {
-			if err := m.collectOutput(submissionID); err != nil {
-				log.Printf("[flauto] submission %s: output collection: %v", submissionID, err)
-			}
-			m.sessionEnded(submissionID)
-		}()
 	}()
 
 	m.emit(s, "Starting FL session", "ok", fmt.Sprintf(
 		"Session %s started — training is now running on the server VM — %d rounds, %d local epochs, lr %g, batch %d",
 		sessionID, fl.NumRounds, fl.LocalEpochs, fl.LearningRate, fl.BatchSize))
-	log.Printf("[flauto] submission %s: FL session %s started on %s", submissionID, sessionID, ownerIP)
+	log.Printf("[flauto] job %s: FL session %s started on %s", jobID, sessionID, ownerIP)
 }
 
 // followLost waits for a training whose execute_command connection broke: the
 // training itself goes on on the VMs. It returns nil once no session runs there
 // any more (fetching the result tells whether it is complete), or an error when
 // the training never began or the gateway stays out of reach.
-func (m *Manager) followLost(submissionID string, s *submissionState, ownerIP, sessionID string, cause error) error {
+func (m *Manager) followLost(jobID string, s *sessionState, ownerIP, sessionID string, cause error) error {
 	var op *net.OpError
 	if s.ctx.Err() != nil || errors.As(cause, &op) && op.Op == "dial" {
 		return cause // aborted, or the command never got there
 	}
-	log.Printf("[flauto] submission %s: lost the connection to the training, following it: %v", submissionID, cause)
+	log.Printf("[flauto] job %s: lost the connection to the training, following it: %v", jobID, cause)
 	interval := m.roundPollInterval
 	if interval <= 0 {
 		interval = defaultRoundPollInterval
@@ -683,7 +642,7 @@ func (m *Manager) followLost(submissionID string, s *submissionState, ownerIP, s
 	}
 }
 
-func (m *Manager) sessionRunning(s *submissionState, client *http.Client, ownerIP, sessionID string) (bool, error) {
+func (m *Manager) sessionRunning(s *sessionState, client *http.Client, ownerIP, sessionID string) (bool, error) {
 	req, err := m.gatewayRequest(http.MethodGet, fmt.Sprintf("https://%s:%d/get_status?session_id=%s", ownerIP, m.restPort, url.QueryEscape(sessionID)), nil)
 	if err != nil {
 		return false, err
@@ -705,32 +664,27 @@ func (m *Manager) sessionRunning(s *submissionState, client *http.Client, ownerI
 	return out.Status == "running", nil
 }
 
-// sessionFLConfig fetches the fl_config of the contract the session is
-// pinned to (s.contract) and builds the federated_learning_config from it.
-// It checks gov_layer returned that very contract, for this submission.
-func (m *Manager) sessionFLConfig(submissionID string, s *submissionState) (*govclient.FLRunConfig, map[string]any, error) {
+// sessionFLConfig reads the fl_config of the job's contract and builds the
+// federated_learning_config from it. The contract must be the one the session
+// is pinned to (s.contract).
+func (m *Manager) sessionFLConfig(jobID string, s *sessionState) (*FLRunConfig, map[string]any, error) {
 	if m.flConfig == nil {
-		return nil, nil, fmt.Errorf("no gov_layer configured to read the contract's FL settings from")
+		return nil, nil, fmt.Errorf("nothing to read the contract's FL settings from")
 	}
 	s.mu.Lock()
 	pin := s.contract
 	s.mu.Unlock()
-	if pin.ProjectID == "" {
+	if pin.ContractID == "" {
 		return nil, nil, fmt.Errorf("no contract pinned for this session (the gateway certificate names it)")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), flConfigTimeout)
 	defer cancel()
-	c, err := m.flConfig.ContractByProject(ctx, pin.ProjectID)
+	c, err := m.flConfig.JobContract(ctx, jobID)
 	if err != nil {
 		return nil, nil, fmt.Errorf("read the contract's FL settings: %w", err)
 	}
-	switch {
-	case c.ProjectID != pin.ProjectID:
-		return nil, nil, fmt.Errorf("gov_layer returned project %s, not the pinned %s", c.ProjectID, pin.ProjectID)
-	case pin.ContractID != "" && c.ContractID != pin.ContractID:
-		return nil, nil, fmt.Errorf("project %s holds contract %s, not the gateway certificate's %s", pin.ProjectID, c.ContractID, pin.ContractID)
-	case c.SessionID != submissionID:
-		return nil, nil, fmt.Errorf("contract %s belongs to submission %s, not %s", c.ContractID, c.SessionID, submissionID)
+	if c.ContractID != pin.ContractID {
+		return nil, nil, fmt.Errorf("job %s is for contract %s, not the gateway certificate's %s", jobID, c.ContractID, pin.ContractID)
 	}
 	fl := c.FLConfig
 	cfg, err := sessionConfigFor(fl)

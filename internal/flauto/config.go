@@ -3,9 +3,16 @@ package flauto
 import (
 	"encoding/json"
 	"fmt"
-
-	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/govclient"
 )
+
+// FLRunConfig is the signed contract's training settings: the knobs the
+// parties agreed on for this session.
+type FLRunConfig struct {
+	NumRounds    int     `json:"num_rounds"`
+	LocalEpochs  int     `json:"local_epochs"`
+	LearningRate float64 `json:"learning_rate"`
+	BatchSize    int     `json:"batch_size"`
+}
 
 // flotillaQuicksetupConfig is a Go transcription of
 // Flotilla_Deployment/config/flotilla_quicksetup_config.yaml (CIFAR10_IID +
@@ -69,7 +76,7 @@ var flotillaQuicksetupConfig = map[string]any{
 }
 
 // CheckFLConfig reports why a session could not be run with fl, or nil.
-func CheckFLConfig(fl *govclient.FLRunConfig) error {
+func CheckFLConfig(fl *FLRunConfig) error {
 	_, err := sessionConfigFor(fl)
 	return err
 }
@@ -86,7 +93,7 @@ func ModelID() string {
 // flo_server retries a config it cannot run forever — and applied to a deep
 // copy of flotillaQuicksetupConfig (model, dataset, aggregator), never to the
 // package-level map itself.
-func sessionConfigFor(fl *govclient.FLRunConfig) (map[string]any, error) {
+func sessionConfigFor(fl *FLRunConfig) (map[string]any, error) {
 	if fl == nil {
 		return nil, fmt.Errorf("the contract has no fl_config")
 	}

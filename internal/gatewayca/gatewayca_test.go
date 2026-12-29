@@ -1,7 +1,8 @@
-package gatewayca
+package gatewayca_test
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -10,23 +11,25 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/hex"
-	"encoding/json"
 	"encoding/pem"
 	"net"
-	"os"
-	"path/filepath"
 	"testing"
 	"time"
+
+	. "github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/gatewayca"
+	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/memdb"
 )
 
-func newCA(t *testing.T) (*CA, string) {
+var ctx = context.Background()
+
+func newCA(t *testing.T) (*CA, *memdb.DB) {
 	t.Helper()
-	dir := t.TempDir()
-	ca, err := LoadOrCreate(filepath.Join(dir, "ca.key"), filepath.Join(dir, "ca.pem"), filepath.Join(dir, "records"))
+	db := memdb.New()
+	ca, err := LoadOrCreate(ctx, db)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return ca, dir
+	return ca, db
 }
 
 func newCSR(t *testing.T, key any) string {
@@ -48,12 +51,12 @@ func p256CSR(t *testing.T) string {
 }
 
 func auth(validUntil time.Time) Authorization {
-	return Authorization{ContractID: "contract-1", ProjectID: "proj-1", JobID: "job-1", SubmissionID: "sub-1",
+	return Authorization{ContractID: "contract-1", JobID: "job-1",
 		ValidUntil: validUntil, Parties: []Party{{ID: "kc-alice", Name: "alice"}}}
 }
 
 func TestCACreatedAndReloaded(t *testing.T) {
-	ca, dir := newCA(t)
+	ca, db := newCA(t)
 	c := ca.Certificate()
 	if !c.IsCA || !c.BasicConstraintsValid || c.MaxPathLen != 0 || !c.MaxPathLenZero {
 		t.Fatalf("CA constraints wrong: IsCA=%t BCV=%t MaxPathLen=%d Zero=%t", c.IsCA, c.BasicConstraintsValid, c.MaxPathLen, c.MaxPathLenZero)
@@ -67,15 +70,13 @@ func TestCACreatedAndReloaded(t *testing.T) {
 	if err := c.CheckSignatureFrom(c); err != nil {
 		t.Fatalf("CA is not self-signed: %v", err)
 	}
-	onDisk, err := os.ReadFile(filepath.Join(dir, "ca.pem"))
-	if err != nil || !bytes.Equal(onDisk, ca.CAPEM()) {
-		t.Fatalf("CA PEM not written: %v", err)
-	}
-	if st, err := os.Stat(filepath.Join(dir, "ca.key")); err != nil || st.Mode().Perm() != 0o600 {
-		t.Fatalf("CA key not written 0600: %v %v", st, err)
-	}
+	db.Do(func(d *memdb.DB) {
+		if k := d.Keys["gateway-ca"]; !bytes.Equal(k.Certificate, ca.CAPEM()) || len(k.Key) == 0 {
+			t.Fatal("CA not saved")
+		}
+	})
 
-	again, err := LoadOrCreate(filepath.Join(dir, "ca.key"), filepath.Join(dir, "ca.pem"), filepath.Join(dir, "records"))
+	again, err := LoadOrCreate(ctx, db)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,22 +85,36 @@ func TestCACreatedAndReloaded(t *testing.T) {
 	}
 }
 
-func TestCACertRegeneratedOnKeyChange(t *testing.T) {
-	ca, dir := newCA(t)
-	if err := os.Remove(filepath.Join(dir, "ca.key")); err != nil {
-		t.Fatal(err)
-	}
-	fresh, err := LoadOrCreate(filepath.Join(dir, "ca.key"), filepath.Join(dir, "ca.pem"), filepath.Join(dir, "records"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if fresh.Certificate().SerialNumber.Cmp(ca.Certificate().SerialNumber) == 0 || !fresh.key.PublicKey.Equal(fresh.Certificate().PublicKey) {
-		t.Fatal("CA certificate not regenerated for the new key")
+// Clients pin the certificate: what cannot be used is never replaced.
+func TestBrokenCAIsNotReplaced(t *testing.T) {
+	_, other := newCA(t)
+	var another memdb.Key
+	other.Do(func(d *memdb.DB) { another = d.Keys["gateway-ca"] })
+	for name, breakIt := range map[string]func(k *memdb.Key){
+		"certificate of another key": func(k *memdb.Key) { k.Certificate = another.Certificate },
+		"no certificate":             func(k *memdb.Key) { k.Certificate = nil },
+		"garbage key":                func(k *memdb.Key) { k.Key = []byte("garbage") },
+	} {
+		_, db := newCA(t)
+		var broken memdb.Key
+		db.Do(func(d *memdb.DB) {
+			broken = d.Keys["gateway-ca"]
+			breakIt(&broken)
+			d.Keys["gateway-ca"] = broken
+		})
+		if _, err := LoadOrCreate(ctx, db); err == nil {
+			t.Errorf("%s: loaded", name)
+		}
+		db.Do(func(d *memdb.DB) {
+			if k := d.Keys["gateway-ca"]; !bytes.Equal(k.Key, broken.Key) || !bytes.Equal(k.Certificate, broken.Certificate) {
+				t.Errorf("%s: replaced", name)
+			}
+		})
 	}
 }
 
 func TestIssue(t *testing.T) {
-	ca, dir := newCA(t)
+	ca, db := newCA(t)
 	validUntil := time.Now().Add(48 * time.Hour).UTC()
 	a := auth(validUntil)
 	got, err := ca.Issue(p256CSR(t), net.ParseIP("10.1.2.3"), a, time.Now())
@@ -125,7 +140,7 @@ func TestIssue(t *testing.T) {
 	if !leaf.NotAfter.Equal(validUntil.Truncate(time.Second)) || !got.NotAfter.Equal(leaf.NotAfter) {
 		t.Fatalf("NotAfter %v, want %v", leaf.NotAfter, validUntil.Truncate(time.Second))
 	}
-	if leaf.Subject.CommonName != "flotilla-gateway-proj-1" {
+	if leaf.Subject.CommonName != "flotilla-gateway-contract-1" {
 		t.Fatalf("CN = %q", leaf.Subject.CommonName)
 	}
 	if !bytes.Equal(leaf.AuthorityKeyId, ca.Certificate().SubjectKeyId) {
@@ -136,16 +151,15 @@ func TestIssue(t *testing.T) {
 		t.Fatalf("fingerprint/serial mismatch: %+v", got)
 	}
 
-	raw, err := os.ReadFile(filepath.Join(dir, "records", got.Serial+".json"))
-	if err != nil {
-		t.Fatalf("issued certificate not recorded: %v", err)
-	}
 	var rec Record
-	if err := json.Unmarshal(raw, &rec); err != nil {
-		t.Fatal(err)
-	}
-	if rec.Serial != got.Serial || rec.ServerIP != "10.1.2.3" || rec.ProjectID != "proj-1" || rec.ContractID != "contract-1" ||
-		rec.SubmissionID != "sub-1" || rec.JobID != "job-1" || rec.FingerprintSHA256 != got.FingerprintSHA256 {
+	db.Do(func(d *memdb.DB) {
+		if len(d.Certificates) != 1 {
+			t.Fatal("issued certificate not recorded")
+		}
+		rec = d.Certificates[0]
+	})
+	if rec.Serial != got.Serial || rec.ServerIP != "10.1.2.3" || rec.ContractID != "contract-1" ||
+		rec.JobID != "job-1" || rec.FingerprintSHA256 != got.FingerprintSHA256 {
 		t.Fatalf("recorded %+v", rec)
 	}
 }
@@ -168,7 +182,7 @@ func TestIssueRSAKeyUsage(t *testing.T) {
 }
 
 func TestIssueRejects(t *testing.T) {
-	ca, dir := newCA(t)
+	ca, db := newCA(t)
 	weak, err := rsa.GenerateKey(rand.Reader, 1024)
 	if err != nil {
 		t.Fatal(err)
@@ -198,18 +212,16 @@ func TestIssueRejects(t *testing.T) {
 			}
 		})
 	}
-	if entries, _ := os.ReadDir(filepath.Join(dir, "records")); len(entries) != 0 {
-		t.Fatalf("rejected requests recorded certificates: %v", entries)
-	}
+	db.Do(func(d *memdb.DB) {
+		if len(d.Certificates) != 0 {
+			t.Fatalf("rejected requests recorded certificates: %v", d.Certificates)
+		}
+	})
 }
 
 func TestIssueRecordFailureWithholdsCert(t *testing.T) {
-	ca, dir := newCA(t)
-	// A file where the records directory should be makes the record fail.
-	ca.recordsDir = filepath.Join(dir, "blocked", "records")
-	if err := os.WriteFile(filepath.Join(dir, "blocked"), nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	ca, db := newCA(t)
+	db.SetDown(true)
 	if got, err := ca.Issue(p256CSR(t), net.ParseIP("10.0.0.1"), auth(time.Now().Add(time.Hour)), time.Now()); err == nil || got != nil {
 		t.Fatalf("got %+v, %v; want no certificate when it cannot be recorded", got, err)
 	}

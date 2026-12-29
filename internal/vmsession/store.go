@@ -1,30 +1,25 @@
 // Package vmsession is the relay for VM-provisioning progress, ported from
-// p3dx-aaa/src/services/vmProvisioning.service.js. Backs both the
-// auto-provision SSE stream and the legacy deploy.sh-driven flow (a
-// participant's own local run of p3dx-infra-manager's terraform/fl-participant-vm/deploy.sh, reporting
-// status back over POST /events with a token instead of a JWT).
+// p3dx-aaa/src/services/vmProvisioning.service.js. Backs the progress SSE
+// stream and the runs list.
 //
-// A Store made with NewPersistentStore also keeps every run on disk (one JSON
-// file per token), so a participant can reopen a run's progress panel days
-// later and after an orchestrator restart. Secrets never enter a Session: the
-// run's SSH private key stays in provisioning's memory only.
+// A Store made with NewPersistentStore also keeps every run in the database,
+// so a participant can reopen a run's progress panel days later and after an
+// orchestrator restart. Secrets never enter a Session: the run's SSH private
+// key stays in provisioning's memory only.
 package vmsession
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
-	"fmt"
-	"log"
-	"os"
-	"path/filepath"
-	"regexp"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/persist"
 )
 
 // DefaultRetention is how long a run is kept after its last change — long
@@ -45,37 +40,43 @@ type Event struct {
 
 // RunInfo describes a run when it is created.
 type RunInfo struct {
-	Username     string
-	Role         string
-	SubmissionID string
-	VMName       string
-	// OutputOwner is the submission's output owner on a server ("user") VM
-	// run started by someone else (the operator), so the owner can list it.
+	Username string
+	Role     string
+	JobID    string
+	VMName   string
+	// OutputOwner is the job's output owner on a server ("user") VM
+	// run, who can list it even when it is not their own.
 	OutputOwner string
 }
 
-// Session tracks one provisioning run. Its JSON form is the on-disk record.
+// Session tracks one provisioning run; it is also the saved record.
 type Session struct {
-	// Token is kept in the record because the run is looked up by it (the
-	// SSE stream, the runs list) while the file is named by its hash.
-	Token        string    `json:"token,omitempty"`
-	Username     string    `json:"username"`
-	Role         string    `json:"role"`
-	SubmissionID string    `json:"submissionId,omitempty"`
-	VMName       string    `json:"vmName,omitempty"`
-	OutputOwner  string    `json:"outputOwner,omitempty"`
-	Status       string    `json:"status"`
-	VMReady      bool      `json:"vmReady"`
-	Events       []Event   `json:"events"`
-	CreatedAt    time.Time `json:"createdAt"`
-	UpdatedAt    time.Time `json:"updatedAt"`
+	// Token is kept in the record (encrypted) because the run is looked up by
+	// it (the SSE stream, the runs list).
+	Token       string    `json:"token,omitempty"`
+	Username    string    `json:"username"`
+	Role        string    `json:"role"`
+	JobID       string    `json:"jobId,omitempty"`
+	VMName      string    `json:"vmName,omitempty"`
+	OutputOwner string    `json:"outputOwner,omitempty"`
+	Status      string    `json:"status"`
+	VMReady     bool      `json:"vmReady"`
+	Events      []Event   `json:"events"`
+	CreatedAt   time.Time `json:"createdAt"`
+	UpdatedAt   time.Time `json:"updatedAt"`
 
 	// Failed latches Status at "error", whatever is reported later.
 	Failed bool `json:"failed,omitempty"`
 	// rev counts changes: the SSE stream re-sends on any change (an event
-	// replaced in place keeps len(Events)), and persistence skips a write
-	// that a newer one already overtook.
+	// replaced in place keeps len(Events)).
 	rev uint64
+}
+
+// Database is where the runs are kept.
+type Database interface {
+	LoadRuns(ctx context.Context) ([]Session, error)
+	SaveRun(ctx context.Context, run Session) error
+	DeleteRun(ctx context.Context, token string) error
 }
 
 // Store is a thread-safe token -> Session map, optionally persisted.
@@ -84,57 +85,60 @@ type Store struct {
 	sessions  map[string]*Session
 	retention time.Duration
 
-	dir       string // "" = memory only
-	writeMu   sync.Mutex
-	written   map[string]uint64 // token -> rev last written to disk
-	restarted map[string]bool   // tokens Load marked as killed by a restart
-	// keep names the submissions whose runs a restart does not end.
-	keep []func(submissionID string) bool
+	db    Database // nil = memory only
+	saver persist.Saver
+	// keep names the jobs whose runs a restart does not end.
+	keep []func(jobID string) bool
 }
 
-// NewStore returns a memory-only store (tests, cmd/postapply).
+// NewStore returns a memory-only store (tests).
 func NewStore() *Store {
-	return &Store{sessions: make(map[string]*Session), retention: DefaultRetention, written: map[string]uint64{}}
+	return &Store{sessions: make(map[string]*Session), retention: DefaultRetention}
 }
 
-// NewPersistentStore returns a store that keeps every run as
-// <dir>/<sha256(token)>.json (dir 0700, files 0600) and loads the runs already there. A run that was still
-// provisioning when the previous process stopped can never finish (its
-// terraform child and SSH key died with it), so it is marked failed — unless
-// keep says its submission carries on (a queued job that is still waiting).
-func NewPersistentStore(dir string, retention time.Duration, keep ...func(submissionID string) bool) (*Store, error) {
+// NewPersistentStore returns a store that keeps every run in db and loads the
+// runs already there. A run that was still provisioning when the previous
+// process stopped can never finish (its terraform child and SSH key died with
+// it), so it is marked failed — unless keep says its job carries on (a queued
+// job that is still waiting).
+func NewPersistentStore(ctx context.Context, db Database, retention time.Duration, keep ...func(jobID string) bool) (*Store, error) {
 	s := NewStore()
 	s.keep = keep
 	if retention > 0 {
 		s.retention = retention
 	}
-	s.dir = dir
-	s.restarted = map[string]bool{}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, err
-	}
-	if err := os.Chmod(dir, 0o700); err != nil {
-		return nil, err
-	}
-	if err := s.load(); err != nil {
+	s.db = db
+	if err := s.load(ctx); err != nil {
 		return nil, err
 	}
 	return s, nil
 }
 
-var (
-	tokenRe = regexp.MustCompile(`^[0-9a-f]{48}$`)
-	hashRe  = regexp.MustCompile(`^[0-9a-f]{64}$`)
-)
-
-// fileName is a run's on-disk name: the token's sha256, so a directory
-// listing or backup does not hand out working run tokens.
-func fileName(token string) string {
-	sum := sha256.Sum256([]byte(token))
-	return hex.EncodeToString(sum[:]) + ".json"
+// save keeps the run as it is now, or forgets it when it is gone. A save that
+// fails is tried again until it works.
+func (s *Store) save(token string) {
+	if s.db == nil {
+		return
+	}
+	sum := sha256.Sum256([]byte(token)) // the key is logged: not the token
+	_ = s.saver.Save("run "+hex.EncodeToString(sum[:8]), func() error {
+		s.mu.Lock()
+		session, ok := s.sessions[token]
+		var run Session
+		if ok {
+			run = *session
+			run.Events = slices.Clone(session.Events)
+		}
+		s.mu.Unlock()
+		if !ok {
+			return s.db.DeleteRun(context.Background(), token)
+		}
+		return s.db.SaveRun(context.Background(), run)
+	})
 }
 
-func (s *Store) path(token string) string { return filepath.Join(s.dir, fileName(token)) }
+// Flush saves what could not be saved yet, until ctx ends.
+func (s *Store) Flush(ctx context.Context) int { return s.saver.Flush(ctx) }
 
 // CanAccess reports whether username may use the run's token for a
 // sensitive action: it is their run, or a server VM run whose output they own.
@@ -145,60 +149,25 @@ func (s *Store) CanAccess(token, username string) bool {
 	return ok && username != "" && (r.Username == username || (r.Role == "user" && r.OutputOwner == username))
 }
 
-func (s *Store) load() error {
-	entries, err := os.ReadDir(s.dir)
+func (s *Store) load(ctx context.Context) error {
+	saved, err := s.db.LoadRuns(ctx)
 	if err != nil {
 		return err
 	}
 	cutoff := time.Now().Add(-s.retention)
+	var changed []string // to be saved, or deleted
 	s.mu.Lock()
-	var dirty []string
-	for _, e := range entries {
-		base, ok := strings.CutSuffix(e.Name(), ".json")
-		if e.IsDir() || !ok || !(tokenRe.MatchString(base) || hashRe.MatchString(base)) {
-			continue
-		}
-		legacy := tokenRe.MatchString(base) // old layout: named by the raw token
-		path := filepath.Join(s.dir, e.Name())
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			log.Printf("[vmsession] skipping %s: %v", path, err)
-			continue
-		}
-		var session Session
-		if err := json.Unmarshal(raw, &session); err != nil {
-			log.Printf("[vmsession] skipping %s: %v", path, err)
-			continue
-		}
+	for _, session := range saved {
+		token := session.Token
 		if session.UpdatedAt.Before(cutoff) {
-			_ = os.Remove(path)
+			changed = append(changed, token)
 			continue
-		}
-		token := base
-		if !legacy {
-			token = session.Token
-			if !tokenRe.MatchString(token) || fileName(token) != e.Name() {
-				log.Printf("[vmsession] skipping %s: token does not match file name", path)
-				continue
-			}
-		}
-		session.Token = token
-		if legacy {
-			// Migrate: rewrite under the hashed name, drop the token-named file.
-			if data, err := json.Marshal(&session); err == nil {
-				if err := writeAtomic(s.path(token), data); err == nil {
-					_ = os.Remove(path)
-				} else {
-					log.Printf("[vmsession] migrate %s: %v", path, err)
-				}
-			}
 		}
 		if session.Events == nil {
 			session.Events = []Event{}
 		}
-		// An auto-create run (it has a VMName) may die before its first
-		// event; a bare deploy.sh token ("idle", no VMName) is still usable.
-		if !session.VMReady && !s.kept(session.SubmissionID) &&
+		// A run that names a VM may die before its first event.
+		if !session.VMReady && !s.kept(session.JobID) &&
 			(session.Status == "running" || (session.Status == "idle" && session.VMName != "")) {
 			// Not via appendLocked: that would latch VMReady, but this run
 			// has no VM key to download — it died with the old process.
@@ -208,125 +177,38 @@ func (s *Store) load() error {
 			})
 			session.Status = "error"
 			session.UpdatedAt = time.Now()
-			s.restarted[token] = true
-			dirty = append(dirty, token)
+			changed = append(changed, token)
 		}
 		session.rev = 1
 		s.sessions[token] = &session
 	}
-	var writes []pendingWrite
-	for _, token := range dirty {
-		writes = append(writes, s.prepareLocked(token))
-	}
 	s.mu.Unlock()
-	for _, w := range writes {
-		s.write(w)
+	for _, token := range changed {
+		s.save(token)
 	}
 	return nil
 }
 
-func (s *Store) kept(submissionID string) bool {
-	return slices.ContainsFunc(s.keep, func(k func(string) bool) bool { return k(submissionID) })
-}
-
-// Resumable lists the loaded runs that belong to a submission and survived
-// the restart, token -> submission, so the caller can re-register them for
-// that submission's FL events.
-func (s *Store) Resumable() map[string]string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := map[string]string{}
-	for token, session := range s.sessions {
-		if session.SubmissionID != "" && !s.restarted[token] {
-			out[token] = session.SubmissionID
-		}
-	}
-	return out
+func (s *Store) kept(jobID string) bool {
+	return slices.ContainsFunc(s.keep, func(k func(string) bool) bool { return k(jobID) })
 }
 
 func nowStamp() string { return time.Now().UTC().Format("2006-01-02T15:04:05.000Z07:00") }
 
-// dropExpiredLocked forgets runs untouched for longer than the retention.
-func (s *Store) dropExpiredLocked() {
+// dropExpiredLocked forgets runs untouched for longer than the retention and
+// returns their tokens, for save to delete.
+func (s *Store) dropExpiredLocked() (gone []string) {
 	cutoff := time.Now().Add(-s.retention)
 	for token, session := range s.sessions {
 		if session.UpdatedAt.Before(cutoff) {
 			delete(s.sessions, token)
-			if s.dir != "" {
-				_ = os.Remove(s.path(token))
-			}
+			gone = append(gone, token)
 		}
 	}
+	return gone
 }
 
-type pendingWrite struct {
-	token string
-	rev   uint64
-	data  []byte
-}
-
-// prepareLocked bumps the session's revision and snapshots it for write.
-func (s *Store) prepareLocked(token string) pendingWrite {
-	session := s.sessions[token]
-	session.rev++
-	if s.dir == "" {
-		return pendingWrite{}
-	}
-	data, err := json.Marshal(session)
-	if err != nil {
-		log.Printf("[vmsession] marshal run: %v", err)
-		return pendingWrite{}
-	}
-	return pendingWrite{token: token, rev: session.rev, data: data}
-}
-
-// write persists one snapshot atomically (temp file + rename). Called
-// without s.mu so disk I/O never blocks readers; a snapshot older than one
-// already written is dropped, so concurrent writers can't regress the file.
-func (s *Store) write(w pendingWrite) {
-	if w.data == nil {
-		return
-	}
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	if s.written[w.token] >= w.rev {
-		return
-	}
-	if err := writeAtomic(s.path(w.token), w.data); err != nil {
-		log.Printf("[vmsession] persist run: %v", err)
-		return
-	}
-	s.written[w.token] = w.rev
-}
-
-func writeAtomic(path string, data []byte) error {
-	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
-	if err != nil {
-		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		os.Remove(tmp.Name())
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		os.Remove(tmp.Name())
-		return err
-	}
-	if err := os.Rename(tmp.Name(), path); err != nil {
-		os.Remove(tmp.Name())
-		return fmt.Errorf("rename %s: %w", path, err)
-	}
-	return nil
-}
-
-// CreateToken mints a token identifying which logged-in user a later
-// provisioning run (or deploy.sh invocation) belongs to.
-func (s *Store) CreateToken(username, role string) string {
-	return s.CreateRun(RunInfo{Username: username, Role: role})
-}
-
-// CreateRun mints a run token carrying the run's submission/VM details.
+// CreateRun mints a run token carrying the run's job/VM details.
 func (s *Store) CreateRun(info RunInfo) string {
 	buf := make([]byte, 24)
 	_, _ = rand.Read(buf)
@@ -334,22 +216,25 @@ func (s *Store) CreateRun(info RunInfo) string {
 	now := time.Now()
 
 	s.mu.Lock()
-	s.dropExpiredLocked()
+	gone := s.dropExpiredLocked()
 	s.sessions[token] = &Session{
-		Token:        token,
-		Username:     info.Username,
-		Role:         info.Role,
-		SubmissionID: info.SubmissionID,
-		VMName:       info.VMName,
-		OutputOwner:  info.OutputOwner,
-		Status:       "idle",
-		Events:       []Event{},
-		CreatedAt:    now,
-		UpdatedAt:    now,
+		Token:       token,
+		Username:    info.Username,
+		Role:        info.Role,
+		JobID:       info.JobID,
+		VMName:      info.VMName,
+		OutputOwner: info.OutputOwner,
+		Status:      "idle",
+		Events:      []Event{},
+		CreatedAt:   now,
+		UpdatedAt:   now,
+		rev:         1,
 	}
-	w := s.prepareLocked(token)
 	s.mu.Unlock()
-	s.write(w)
+	for _, old := range gone {
+		s.save(old)
+	}
+	s.save(token)
 	return token
 }
 
@@ -418,9 +303,9 @@ func (s *Store) putEvent(token string, ev Event, replace bool) bool {
 		session.Status = "error"
 	}
 	session.UpdatedAt = time.Now()
-	w := s.prepareLocked(token)
+	session.rev++
 	s.mu.Unlock()
-	s.write(w)
+	s.save(token)
 	return true
 }
 
@@ -448,20 +333,20 @@ func (s *Store) Get(token string) (Snapshot, bool) {
 
 // RunSummary is one run in a ListRuns result.
 type RunSummary struct {
-	Token        string    `json:"token"`
-	Role         string    `json:"role"`
-	SubmissionID string    `json:"submissionId"`
-	VMName       string    `json:"vmName"`
-	Status       string    `json:"status"`
-	VMReady      bool      `json:"vmReady"`
-	CreatedAt    time.Time `json:"createdAt"`
-	UpdatedAt    time.Time `json:"updatedAt"`
+	Token     string    `json:"token"`
+	Role      string    `json:"role"`
+	JobID     string    `json:"jobId"`
+	VMName    string    `json:"vmName"`
+	Status    string    `json:"status"`
+	VMReady   bool      `json:"vmReady"`
+	CreatedAt time.Time `json:"createdAt"`
+	UpdatedAt time.Time `json:"updatedAt"`
 }
 
 // ListRuns returns the runs username may reopen, newest first: their own,
-// plus server ("user") VM runs started for a submission they own the output
-// of. submissionID, if set, narrows to that submission.
-func (s *Store) ListRuns(username, submissionID string) []RunSummary {
+// plus server ("user") VM runs started for a job they own the output
+// of. jobID, if set, narrows to that job.
+func (s *Store) ListRuns(username, jobID string) []RunSummary {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := []RunSummary{}
@@ -472,10 +357,10 @@ func (s *Store) ListRuns(username, submissionID string) []RunSummary {
 		if r.Username != username && !(r.Role == "user" && r.OutputOwner == username) {
 			continue
 		}
-		if submissionID != "" && r.SubmissionID != submissionID {
+		if jobID != "" && r.JobID != jobID {
 			continue
 		}
-		out = append(out, RunSummary{Token: token, Role: r.Role, SubmissionID: r.SubmissionID, VMName: r.VMName,
+		out = append(out, RunSummary{Token: token, Role: r.Role, JobID: r.JobID, VMName: r.VMName,
 			Status: r.Status, VMReady: r.VMReady, CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt})
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -487,27 +372,27 @@ func (s *Store) ListRuns(username, submissionID string) []RunSummary {
 	return out
 }
 
-// RunRef names one run of a submission.
+// RunRef names one run of a job.
 type RunRef struct {
 	Token    string
 	Role     string
 	Username string
 }
 
-// SubmissionRuns returns the submission's latest run per (role, username) —
+// JobRuns returns the job's latest run per (role, username) —
 // e.g. its server VM run and each provider's client VM run — so later
 // phases (the VM teardown) can report on the panels that show them. Works
 // after a restart for a persistent store.
-func (s *Store) SubmissionRuns(submissionID string) []RunRef {
+func (s *Store) JobRuns(jobID string) []RunRef {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if submissionID == "" {
+	if jobID == "" {
 		return nil
 	}
 	type key struct{ role, user string }
 	latest := map[key]*Session{}
 	for _, r := range s.sessions {
-		if r.SubmissionID != submissionID {
+		if r.JobID != jobID {
 			continue
 		}
 		k := key{r.Role, strings.ToLower(r.Username)}

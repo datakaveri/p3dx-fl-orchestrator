@@ -1,7 +1,6 @@
-// Package flrun runs the jobs taken from the queue (queue mode), one at a
-// time: wait for the providers' Azure access, create every VM, train, save the
-// result, delete the VMs, and tell gov_layer how it went. It reuses the VM
-// creation, gateway, training and teardown code of the other mode.
+// Package flrun runs the jobs taken from the queue, one at a time: wait for
+// the providers' Azure access, create every VM, train, save the result, delete
+// the VMs, and tell gov_layer how it went.
 //
 // Every job ends in one place (end), whatever went wrong.
 package flrun
@@ -16,6 +15,7 @@ import (
 
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/flauto"
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/fljob"
+	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/floutput"
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/govjob"
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/infraclient"
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/provisioning"
@@ -32,7 +32,7 @@ type Provisioner interface {
 // Infra is what the runner itself asks the infra manager (*infraclient.Client).
 type Infra interface {
 	Tokens(ctx context.Context, workload, group, owner string) ([]infraclient.Token, error)
-	Wait(ctx context.Context, jobID string, onEvent func(infraclient.Event)) (*infraclient.Job, error)
+	Wait(ctx context.Context, infraJobID string, onEvent func(infraclient.Event)) (*infraclient.Job, error)
 }
 
 // Waits are the runner's timings. New fills in the ones left zero.
@@ -43,11 +43,13 @@ type Waits struct {
 	ReportRetry   time.Duration // 15s
 	ReportTimeout time.Duration // 10s
 	OutputRetry   time.Duration // between the three tries to save the result, 10s
+	OutputStore   time.Duration // how long a result is kept trying while the database is away, 30m
 	Cleanup       time.Duration // how often unfinished deletions are looked at, 10s
 	Redelete      time.Duration // how long after a deletion that failed it is run again, 5m
 	Creation      time.Duration // longest wait for a VM creation still running, 90m
 	CreationRetry time.Duration // 5s
 	Leftover      time.Duration // how often a running deletion is checked, 1s
+	SaveRetry     time.Duration // between tries to save a job before its VMs are made, 2s
 }
 
 func (w *Waits) defaults() {
@@ -58,7 +60,8 @@ func (w *Waits) defaults() {
 		{&w.Token, 2 * time.Hour}, {&w.TokenPoll, 10 * time.Second}, {&w.Report, 2 * time.Minute},
 		{&w.ReportRetry, 15 * time.Second}, {&w.ReportTimeout, 10 * time.Second}, {&w.OutputRetry, 10 * time.Second},
 		{&w.Cleanup, 10 * time.Second}, {&w.Creation, 90 * time.Minute}, {&w.CreationRetry, 5 * time.Second},
-		{&w.Leftover, time.Second}, {&w.Redelete, 5 * time.Minute},
+		{&w.Leftover, time.Second}, {&w.Redelete, 5 * time.Minute}, {&w.SaveRetry, 2 * time.Second},
+		{&w.OutputStore, 30 * time.Minute},
 	} {
 		if *d.wait <= 0 {
 			*d.wait = d.def
@@ -68,15 +71,15 @@ func (w *Waits) defaults() {
 
 // Options are what a Runner works with.
 type Options struct {
-	Jobs      *fljob.Store
-	Runs      *vmsession.Store
-	Flow      *flauto.Manager
-	Prov      Provisioner
-	Creds     *vmcred.Store
-	Infra     Infra
-	Teardown  *teardown.Manager
-	Gov       *govjob.Client
-	OutputDir string // FL_OUTPUT_DIR
+	Jobs     *fljob.Store
+	Runs     *vmsession.Store
+	Flow     *flauto.Manager
+	Prov     Provisioner
+	Creds    *vmcred.Store
+	Infra    Infra
+	Teardown *teardown.Manager
+	Gov      *govjob.Client
+	Results  floutput.Database
 }
 
 // Runner runs the queued jobs. It is also flauto's Watcher.
@@ -274,7 +277,7 @@ const (
 // consumer's) and one per provider. Existing ones are kept.
 func (r *Runner) ensureRuns(j fljob.Job) {
 	have := map[string]bool{}
-	for _, run := range r.o.Runs.SubmissionRuns(j.JobID) {
+	for _, run := range r.o.Runs.JobRuns(j.JobID) {
 		have[run.Role+"/"+strings.ToLower(run.Username)] = true
 	}
 	create := func(role, username, outputOwner string) {
@@ -282,8 +285,8 @@ func (r *Runner) ensureRuns(j fljob.Job) {
 			return
 		}
 		r.o.Runs.CreateRun(vmsession.RunInfo{
-			Username: username, Role: role, SubmissionID: j.JobID,
-			VMName: provisioning.VMName(j.JobID, "", username), OutputOwner: outputOwner,
+			Username: username, Role: role, JobID: j.JobID,
+			VMName: provisioning.VMName(j.JobID), OutputOwner: outputOwner,
 		})
 	}
 	create("user", j.Consumer.Name, j.Consumer.Name)
@@ -294,7 +297,7 @@ func (r *Runner) ensureRuns(j fljob.Job) {
 
 // runToken is the panel of one of the job's runs.
 func (r *Runner) runToken(jobID, role, username string) string {
-	for _, run := range r.o.Runs.SubmissionRuns(jobID) {
+	for _, run := range r.o.Runs.JobRuns(jobID) {
 		if run.Role == role && strings.EqualFold(run.Username, username) {
 			return run.Token
 		}
@@ -303,14 +306,14 @@ func (r *Runner) runToken(jobID, role, username string) string {
 }
 
 func (r *Runner) emitAll(jobID, step, status, message string) {
-	for _, run := range r.o.Runs.SubmissionRuns(jobID) {
+	for _, run := range r.o.Runs.JobRuns(jobID) {
 		r.o.Runs.AppendEvent(run.Token, step, "", status, message)
 	}
 }
 
 // failAll tells every panel the session is over and did not succeed.
 func (r *Runner) failAll(jobID, step, message string) {
-	for _, run := range r.o.Runs.SubmissionRuns(jobID) {
+	for _, run := range r.o.Runs.JobRuns(jobID) {
 		r.o.Runs.Fail(run.Token, step, message)
 	}
 }

@@ -2,21 +2,18 @@ package fljob
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
-	"log"
 	"maps"
-	"os"
-	"path/filepath"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/flauto"
 	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/gatewayca"
-	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/govclient"
+	"github.com/s4r4v4n04/p3dx-fl-orchestrator/internal/persist"
 )
 
 // How a job ended. "" means it has not.
@@ -51,14 +48,14 @@ type Output struct {
 
 // Job is one saved job. It holds no secret.
 type Job struct {
-	JobID        string                `json:"jobId"`
-	ContractID   string                `json:"contractId"`
-	ContractHash string                `json:"contractHash"`
-	Purpose      string                `json:"purpose"`
-	ValidUntil   time.Time             `json:"validUntil"`
-	Consumer     Person                `json:"consumer"`
-	Providers    []Provider            `json:"providers"`
-	Settings     govclient.FLRunConfig `json:"settings"`
+	JobID        string             `json:"jobId"`
+	ContractID   string             `json:"contractId"`
+	ContractHash string             `json:"contractHash"`
+	Purpose      string             `json:"purpose"`
+	ValidUntil   time.Time          `json:"validUntil"`
+	Consumer     Person             `json:"consumer"`
+	Providers    []Provider         `json:"providers"`
+	Settings     flauto.FLRunConfig `json:"settings"`
 	// Problem: why this contract cannot be run.
 	Problem    string    `json:"problem,omitempty"`
 	Seq        int       `json:"seq"` // order of arrival
@@ -110,81 +107,60 @@ func (j Job) clone() Job {
 // ErrUnknownJob: no job with that id is saved.
 var ErrUnknownJob = errors.New("unknown job")
 
-// Store keeps the jobs, one JSON file each. It is safe for concurrent use.
+// Database is where the jobs are kept.
+type Database interface {
+	LoadJobs(ctx context.Context) ([]Job, error)
+	// SaveJob adds the job or replaces it, and has committed when it returns nil.
+	SaveJob(ctx context.Context, j Job) error
+}
+
+// Store keeps the jobs, in memory and in the database. It is safe for
+// concurrent use. mu is never held while the database is written.
 type Store struct {
-	dir string
+	db    Database
+	saver persist.Saver
+	add   sync.Mutex // one Add at a time
 
 	mu   sync.Mutex
 	jobs map[string]*Job
 	seq  int
 }
 
-// Open loads the jobs saved under dir (created 0700 and kept out of git).
-func Open(dir string) (*Store, error) {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, err
-	}
-	ignore := filepath.Join(dir, ".gitignore")
-	if _, err := os.Stat(ignore); errors.Is(err, fs.ErrNotExist) {
-		_ = os.WriteFile(ignore, []byte("*\n"), 0o600)
-	}
-	files, err := filepath.Glob(filepath.Join(dir, "job-*.json"))
+// Open loads the saved jobs.
+func Open(ctx context.Context, db Database) (*Store, error) {
+	saved, err := db.LoadJobs(ctx)
 	if err != nil {
-		return nil, err
+		return nil, err // a job silently missing would leave its VMs behind
 	}
-	s := &Store{dir: dir, jobs: map[string]*Job{}}
-	for _, f := range files {
-		b, err := os.ReadFile(f)
-		if err != nil {
-			return nil, err // a job silently missing would leave its VMs behind
-		}
-		var j Job
-		if err := json.Unmarshal(b, &j); err != nil || j.JobID+".json" != filepath.Base(f) {
-			log.Printf("[fl-jobs] skipping %s: not a saved job", f)
-			continue
-		}
+	s := &Store{db: db, jobs: map[string]*Job{}}
+	for _, j := range saved {
 		s.jobs[j.JobID] = &j
 		s.seq = max(s.seq, j.Seq)
 	}
 	return s, nil
 }
 
-func (s *Store) write(j *Job) error {
-	b, err := json.MarshalIndent(j, "", "  ")
-	if err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(s.dir, "."+j.JobID+".*.tmp")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmp.Name())
-	_, err = tmp.Write(b)
-	if err == nil {
-		err = tmp.Sync() // the message is acknowledged once this is on disk
-	}
-	if cerr := tmp.Close(); err == nil {
-		err = cerr
-	}
-	if err != nil {
-		return err
-	}
-	return os.Rename(tmp.Name(), filepath.Join(s.dir, j.JobID+".json"))
-}
-
-// Add saves a new job. Nothing is kept when it cannot be written.
+// Add saves a new job. Nothing is kept when it cannot be saved.
 func (s *Store) Add(j Job) error {
+	s.add.Lock()
+	defer s.add.Unlock()
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, ok := s.jobs[j.JobID]; ok {
-		return fmt.Errorf("job %s is already saved", j.JobID)
-	}
+	_, known := s.jobs[j.JobID]
 	j = j.clone()
 	j.Seq = s.seq + 1
-	if err := s.write(&j); err != nil {
+	// Used up even if the save fails: it may have committed all the same.
+	if !known {
+		s.seq = j.Seq
+	}
+	s.mu.Unlock()
+	if known {
+		return fmt.Errorf("job %s is already saved", j.JobID)
+	}
+	if err := s.db.SaveJob(context.Background(), j); err != nil {
 		return fmt.Errorf("save job %s: %w", j.JobID, err)
 	}
-	s.seq = j.Seq
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.jobs[j.JobID] = &j
 	return nil
 }
@@ -201,21 +177,33 @@ func (s *Store) Get(jobID string) (Job, bool) {
 }
 
 // Update changes a job and saves it. The change holds in memory even when
-// writing it fails; the error says so.
+// saving it fails; the error says so, and it is saved again until it works.
 func (s *Store) Update(jobID string, change func(*Job)) (Job, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	j, ok := s.jobs[jobID]
 	if !ok {
+		s.mu.Unlock()
 		return Job{}, ErrUnknownJob
 	}
 	change(j)
-	err := s.write(j)
-	if err != nil {
-		log.Printf("[fl-jobs] %s: could not save: %v", jobID, err)
-	}
-	return j.clone(), err
+	out := j.clone()
+	s.mu.Unlock()
+	return out, s.Save(jobID)
 }
+
+// Save saves the job as it is now.
+func (s *Store) Save(jobID string) error {
+	return s.saver.Save("job "+jobID, func() error {
+		j, ok := s.Get(jobID)
+		if !ok {
+			return ErrUnknownJob
+		}
+		return s.db.SaveJob(context.Background(), j)
+	})
+}
+
+// Flush saves what could not be saved yet, until ctx ends.
+func (s *Store) Flush(ctx context.Context) int { return s.saver.Flush(ctx) }
 
 // All returns every job, in order of arrival.
 func (s *Store) All() []Job {
@@ -239,57 +227,67 @@ func (s *Store) Active(contractID string) (Job, bool) {
 	return Job{}, false
 }
 
-// --- What gov_layer answers in the other mode, from the saved job. ---
+// --- What the rest of the service asks about a job's contract ---
 
-// ContractParties is httpapi.ContractSource and teardown.Gov.
-func (s *Store) ContractParties(_ context.Context, submissionID string) (*govclient.Parties, error) {
-	j, ok := s.Get(submissionID)
+var (
+	// ErrNoContract: there is no job, so no contract, with that id.
+	ErrNoContract = errors.New("there is no contract for this job")
+	// ErrContractExpired: the contract has reached its valid_until.
+	ErrContractExpired = errors.New("contract has expired")
+)
+
+// Parties are the contract's signing parties, as far as authorization needs
+// them: UserName is the session's output owner (the consumer), DataProviders
+// the data providers' usernames.
+type Parties struct {
+	UserName      string
+	DataProviders []string
+}
+
+// IsOwner reports whether username is the contract's output owner.
+func (p *Parties) IsOwner(username string) bool {
+	return username != "" && strings.EqualFold(p.UserName, username)
+}
+
+// ContractParties is who the job's contract names (teardown.Jobs).
+func (s *Store) ContractParties(_ context.Context, jobID string) (*Parties, error) {
+	j, ok := s.Get(jobID)
 	if !ok {
-		return nil, govclient.ErrNoContract
+		return nil, ErrNoContract
 	}
-	p := &govclient.Parties{UserName: j.Consumer.Name}
+	p := &Parties{UserName: j.Consumer.Name}
 	for _, pr := range j.Providers {
 		p.DataProviders = append(p.DataProviders, pr.Name)
 	}
 	return p, nil
 }
 
-// ContractByProject is flauto.FLConfigSource: in queue mode a session's
-// project is its contract, and the job is the contract's active one.
-func (s *Store) ContractByProject(_ context.Context, projectID string) (*govclient.Contract, error) {
-	j, ok := s.Active(projectID)
-	if !ok {
-		return nil, fmt.Errorf("no active job for contract %s", projectID)
+// JobContract is flauto.FLConfigSource: the contract and training settings of
+// a job that has not ended.
+func (s *Store) JobContract(_ context.Context, jobID string) (*flauto.Contract, error) {
+	j, ok := s.Get(jobID)
+	if !ok || j.Ended() {
+		return nil, fmt.Errorf("no active job %s", jobID)
 	}
 	settings := j.Settings
-	return &govclient.Contract{ProjectID: j.ContractID, ContractID: j.ContractID, SessionID: j.JobID, FLConfig: &settings}, nil
+	return &flauto.Contract{ContractID: j.ContractID, FLConfig: &settings}, nil
 }
 
 // GatewayAuthorization is postapply.ContractGate. gov_layer verified the
 // signatures before it queued the job.
-func (s *Store) GatewayAuthorization(_ context.Context, submissionID string, now time.Time) (*gatewayca.Authorization, error) {
-	j, ok := s.Get(submissionID)
+func (s *Store) GatewayAuthorization(_ context.Context, jobID string, now time.Time) (*gatewayca.Authorization, error) {
+	j, ok := s.Get(jobID)
 	switch {
 	case !ok:
-		return nil, govclient.ErrNoContract
+		return nil, ErrNoContract
 	case j.Ended() || j.Stopping:
-		return nil, fmt.Errorf("job %s is over", submissionID)
+		return nil, fmt.Errorf("job %s is over", jobID)
 	case !now.Before(j.ValidUntil):
-		return nil, fmt.Errorf("%w (contract %s)", govclient.ErrContractExpired, j.ContractID)
+		return nil, fmt.Errorf("%w (contract %s)", ErrContractExpired, j.ContractID)
 	}
-	a := &gatewayca.Authorization{
-		ContractID: j.ContractID, ProjectID: j.ContractID, JobID: j.JobID,
-		SubmissionID: j.JobID, ValidUntil: j.ValidUntil,
-	}
+	a := &gatewayca.Authorization{ContractID: j.ContractID, JobID: j.JobID, ValidUntil: j.ValidUntil}
 	for _, p := range j.Providers {
 		a.Parties = append(a.Parties, gatewayca.Party{ID: p.UserID, Name: p.Name})
 	}
 	return a, nil
-}
-
-// TeardownNotify is teardown.Gov: gov_layer has no such notice; the runs
-// carry what a person must do (needs).
-func (s *Store) TeardownNotify(_ context.Context, n govclient.TeardownNotice) error {
-	log.Printf("[fl-jobs] %s: teardown %s %s", n.SubmissionID, n.Kind, n.ProviderUsername)
-	return nil
 }
